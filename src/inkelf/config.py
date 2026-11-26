@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import (
     Tuple,
@@ -17,6 +18,9 @@ SCREEN_HEIGHT: int = 720
 FPS: int = 60
 CAPTION: str = "InkElf · 墨生"
 VERSION: str = "0.2.0"
+# 当前是开发版：默认开启 / 调试指令（等价于 --dev）。
+# 正式发布时改成 False，玩家版按 command.md 的权限规则默认关闭。
+DEV_MODE: bool = True
 
 # ---- 色板（严格限制为四种主色，见 proposal.md「视觉方针」） ----
 PAPER: Tuple[int, int, int] = (243, 237, 226)        # 纸白 #F3EDE2
@@ -188,8 +192,11 @@ FONT_CANDIDATES: Tuple[str, ...] = (
 PKG_DIR: Path = Path(__file__).resolve().parent
 #: 源码根目录（src/）
 SRC_DIR: Path = PKG_DIR.parent
-#: 项目根目录（InkElf/）
-ROOT_DIR: Path = SRC_DIR.parent
+#: 项目根目录（InkElf/）；打包成 exe 后改为 exe 所在目录，资源随 exe 一起分发
+if getattr(sys, "frozen", False):  # pragma: no cover - 仅在打包后执行
+    ROOT_DIR: Path = Path(sys.executable).resolve().parent
+else:
+    ROOT_DIR: Path = SRC_DIR.parent
 ASSET_DIR: Path = ROOT_DIR / "assets"
 ART_DIR: Path = ASSET_DIR / "art"
 AUDIO_DIR: Path = ASSET_DIR / "audio"

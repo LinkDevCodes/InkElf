@@ -1,17 +1,21 @@
 """纯 Python 音效合成与播放调度。
 
-用正弦波与噪声在内存里「算」出全部音效，不需要 numpy，也不需要外部音频
-文件。相比 0.1 的单条采样，这里针对「卡顿、重复」做了几件事：
+用正弦波与噪声在内存里「算」出全部音效，不需要 numpy；此外会优先加载
+``assets/audio`` 下的外部采样（吃光、墨蚀减速、屏障反弹、墨灵消散），
+文件存在时用真实采样替换合成音，缺失时自动退回合成音，因此打包时
+带上资源即可，不带也不影响运行。
+
+相比 0.1 的单条采样，这里针对「卡顿、重复」做了几件事：
 
 * **更大的混音缓冲**：``buffer=2048``（约 46 ms），足以覆盖一帧的抖动，
   避免 512 样本缓冲在 60 FPS 下频繁 underrun；
 * **更多通道 + 专用通道**：一次开 24 个通道，其中两个留给循环音（笔触、
   心跳），一次性音效用 ``find_channel`` 抢占，不再出现「通道满了就静音」；
-* **同一种音效的多个变体**：吃光有 6 档递升音高，诞生/开裂/墨蚀/点击各有
-  2 个变体，连续触发时不会机械重复；
+* **同一种音效的多个变体**：合成音里吃光有 6 档递升音高，诞生/开裂/墨蚀/
+  点击各有 2 个变体；外部采样则按峰值归一化，连吃时只做轻微音量变化；
 * **淡入淡出**：笔触循环用 ``fade_ms`` 起停，循环音不再「咔哒」一声切断。
 
-``dump`` 可以把生成的每个变体写成 wav，方便试听。"""
+``dump`` 可以把生成的每个合成变体写成 wav，方便试听。"""
 
 from __future__ import annotations
 
@@ -29,6 +33,7 @@ from typing import (
 
 import pygame
 
+from .config import AUDIO_DIR
 from .utils import (
     clamp,
 )
@@ -49,6 +54,15 @@ _MIXER_BUFFER: int = 2048
 _CHANNEL_TOTAL: int = 24
 _SWISH_CHANNEL: int = 0
 _HEART_CHANNEL: int = 1
+
+#: 外部采样：逻辑名 → (文件名, 归一化后的目标峰值)。
+#: 文件放在 ``assets/audio`` 下；缺失时对应播放方法自动回退到合成音。
+_EXTERNAL_SAMPLES: Dict[str, Tuple[str, float]] = {
+    "eat": ("eat-light.wav", 0.72),
+    "slow": ("slow.wav", 0.42),
+    "rebound": ("rebound.wav", 0.50),
+    "spirit_kill": ("ms-kill-sp.wav", 0.55),
+}
 
 
 class SoundBank:
@@ -72,6 +86,8 @@ class SoundBank:
         self.raw: Dict[str, bytes] = {}
         #: 基础音效名 → 变体列表，播放时随机/递升挑选
         self.pools: Dict[str, List[pygame.mixer.Sound]] = {}
+        #: 外部采样名（eat/slow/rebound/spirit_kill）→ Sound
+        self.samples: Dict[str, pygame.mixer.Sound] = {}
 
         self._swish_channel: Optional[pygame.mixer.Channel] = None
         self._heart_channel: Optional[pygame.mixer.Channel] = None
@@ -109,6 +125,94 @@ class SoundBank:
             self._build()
         except Exception:  # pragma: no cover - 音频异常不应影响游戏
             self.available = False
+            return
+        try:
+            self._load_external_samples()
+        except Exception:  # pragma: no cover - 采样出错时继续用合成音
+            self.samples.clear()
+
+    # ------------------------------------------------------------------ #
+    # 外部采样
+    # ------------------------------------------------------------------ #
+    def _load_external_samples(self) -> None:
+        """加载 ``assets/audio`` 下的外部采样，并按峰值归一化到目标响度。
+
+        只处理 :data:`_EXTERNAL_SAMPLES` 中登记的文件；归一化直接改 PCM
+        数据（混音器只能衰减，不能放大超过 1.0，所以安静的素材必须先
+        把样本本身放大）。文件不存在、格式不受支持或静音时静默跳过，
+        对应播放方法会退回合成音。
+        """
+        if not self.available:
+            return
+        for key, (filename, target_peak) in _EXTERNAL_SAMPLES.items():
+            path = AUDIO_DIR / filename
+            if not path.is_file():
+                continue
+            try:
+                original = pygame.mixer.Sound(str(path))
+                pcm = array("h")
+                pcm.frombytes(original.get_raw())
+            except (pygame.error, OSError, ValueError):  # pragma: no cover
+                continue
+            peak = max((abs(value) for value in pcm), default=0)
+            if peak < 200:
+                # 近乎静音的文件不做归一化，避免把底噪放大成噪音
+                self.samples[key] = original
+                continue
+            scale = (target_peak * 32768.0) / peak
+            if abs(scale - 1.0) > 0.02:
+                for index, value in enumerate(pcm):
+                    amplified = int(value * scale)
+                    pcm[index] = max(-32768, min(32767, amplified))
+                try:
+                    self.samples[key] = pygame.mixer.Sound(buffer=pcm.tobytes())
+                    continue
+                except pygame.error:  # pragma: no cover
+                    pass
+            self.samples[key] = original
+
+    def play_sample(self, name: str, volume: float = 1.0) -> bool:
+        """播放一个外部采样；没有加载到该采样时返回 ``False``。
+
+        :param name: 逻辑名（eat/slow/rebound/spirit_kill）
+        :type name: str
+        :param volume: 音量 0..1
+        :type volume: float
+        :return: 是否真的播放了外部采样
+        :rtype: bool
+        """
+        sound = self.samples.get(name)
+        if not self.available or sound is None:
+            return False
+        self._play_sound(sound, clamp(volume, 0.0, 1.0))
+        return True
+
+    def play_slow(self, volume: float = 0.55) -> None:
+        """墨蚀被闭合屏障减速时的音效。
+
+        :param volume: 音量 0..1
+        :type volume: float
+        """
+        if not self.play_sample("slow", volume):
+            self.play("crack", volume * 0.55)
+
+    def play_rebound(self, volume: float = 0.6) -> None:
+        """墨蚀被开放屏障弹开时的音效。
+
+        :param volume: 音量 0..1
+        :type volume: float
+        """
+        if not self.play_sample("rebound", volume):
+            self.play("crack", volume * 0.7)
+
+    def play_spirit_kill(self, volume: float = 0.65) -> None:
+        """墨灵撞上墨蚀消散时的音效。
+
+        :param volume: 音量 0..1
+        :type volume: float
+        """
+        if not self.play_sample("spirit_kill", volume):
+            self.play("erosion", volume * 0.8)
 
     # ------------------------------------------------------------------ #
     # 合成基础
@@ -521,12 +625,19 @@ class SoundBank:
             self._play_sound(sound, volume)
 
     def play_eat(self, volume: float = 0.55) -> None:
-        """播放吃光音效，并按「连续收集」的档位逐级升高音高。
+        """播放吃光音效。
+
+        有 ``eat-light.wav`` 时优先用外部采样，并用轻微的音量抖动避免
+        连续吃光听起来完全一样；没有采样时退回合成的递升音高变体。
 
         :param volume: 音量 0..1
         :type volume: float
         """
         if not self.available:
+            return
+        if "eat" in self.samples:
+            jitter = self._rng.uniform(0.94, 1.06)
+            self.play_sample("eat", clamp(volume * jitter, 0.0, 1.0))
             return
         pool = self.pools.get("eat")
         if not pool:

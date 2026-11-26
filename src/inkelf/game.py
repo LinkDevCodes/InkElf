@@ -5,9 +5,12 @@
 
 from __future__ import annotations
 
+import io
 import math
 import random
+import struct
 import time
+from pathlib import Path
 from typing import (
     Dict,
     List,
@@ -19,11 +22,16 @@ from typing import (
 import pygame
 
 from .config import (
+    ASSET_DIR,
     BAIT_COST,
+    BAIT_LIFETIME,
+    BAIT_RADIUS,
     BARRIER_BOUNCE_COOLDOWN,
     BARRIER_CLOSED_DRAIN,
+    BARRIER_CLOSED_HP,
     BARRIER_CLOSED_SLOW,
     BARRIER_COST_PER_PX,
+    BARRIER_LIFETIME,
     BARRIER_OPEN_BREAK_CONTACTS,
     BRUSH_BAIT,
     BRUSH_BARRIER,
@@ -31,6 +39,7 @@ from .config import (
     BRUSH_KEYS,
     BRUSH_NAMES,
     CAPTION,
+    DEV_MODE,
     ECO_CRITICAL,
     ECO_DECAY,
     ECO_MAX,
@@ -68,6 +77,7 @@ from .config import (
     IMP_COST_PER_PX,
     IMP_DEW_FLARE_RADIUS,
     IMP_DEW_FLARE_TIME,
+    IMP_INK_MAX,
     IMP_LIMIT,
     IMP_MIN_STROKE_LEN,
     IMP_SEPARATION_DIST,
@@ -84,6 +94,7 @@ from .config import (
     MERGE_INK_THRESHOLD,
     MERGE_MOTE_RADIUS,
     MOTE_ECO,
+    MOTE_IMP_INK,
     MOTE_LIMIT,
     MOTE_SCORE,
     MOTE_SPAWN_INTERVAL,
@@ -140,6 +151,10 @@ from .entities import (
     Residue,
 )
 
+from .devcmd import (
+    DevConsole,
+)
+
 class Game:
     """《墨生》的主控制器：状态机、输入、实体更新与全部绘制。
 
@@ -148,14 +163,19 @@ class Game:
     120 秒后进入压力高潮，180 秒或 300 分获胜。
     """
 
-    def __init__(self, seed: Optional[int] = None, mute: bool = False) -> None:
+    def __init__(self, seed: Optional[int] = None, mute: bool = False,
+                 dev: Optional[bool] = None) -> None:
         """初始化窗口、字体、程序化资源与音频。
 
         :param seed: 随机种子；``None`` 表示每局随机
         :type seed: Optional[int]
         :param mute: 是否静音
         :type mute: bool
+        :param dev: 是否启用 ``/`` 调试指令系统；``None`` 时取 ``config.DEV_MODE``
+        :type dev: Optional[bool]
         """
+        if dev is None:
+            dev = DEV_MODE
         pygame.display.set_caption(CAPTION)
         #: 实际窗口画面；窗口可自由拖动大小，逻辑画面固定 1280×720 再等比缩放
         self.window: pygame.Surface = self._open_window()
@@ -247,6 +267,8 @@ class Game:
         self.merge_used: bool = False
         #: 低生态心跳的当前强度（0..1）
         self.heart_level: float = 0.0
+        #: 墨蚀被闭合屏障减速的音效冷却（避免每帧重放）
+        self.slow_audio_cd: float = 0.0
         #: 露灵吃光时炸开的朱红余光（短暂吸引其他墨灵）
         self.flare_timer: float = 0.0
         self.flare_pos: Tuple[float, float] = (SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2)
@@ -260,6 +282,9 @@ class Game:
         self.result_title: str = ""
         self.result_reason: str = ""
         self.result_message: str = ""
+
+        #: 调试指令系统（``/`` 控制台）；未启用时按 ``/`` 无反应
+        self.dev = DevConsole(self, enabled=dev)
 
         pygame.mouse.set_visible(False)
 
@@ -279,7 +304,66 @@ class Game:
         """
         if size is None:
             size = (SCREEN_WIDTH, SCREEN_HEIGHT)
-        return pygame.display.set_mode(size, pygame.RESIZABLE)
+        surface = pygame.display.set_mode(size, pygame.RESIZABLE)
+        # 每次重建窗口（拖动缩放、最大化）都重新挂一次图标，避免系统图标丢失
+        self._apply_window_icon()
+        return surface
+
+    def _apply_window_icon(self) -> None:
+        """把 ``assets/mo-sheng.ico`` 设为窗口与任务栏图标。
+
+        pygame 的 ``image.load`` 不直接支持 ICO，但这份图标里每一帧都是
+        PNG 编码；这里按 ICONDIR 找到最大的一帧，把内嵌 PNG 交给 pygame。
+        找不到图标或解码失败时静默跳过，不影响游戏启动。
+        """
+        icon = self._load_ico_surface(ASSET_DIR / "mo-sheng.ico")
+        if icon is None:
+            icon = self._load_icon_fallback()
+        if icon is None:
+            return
+        try:
+            pygame.display.set_icon(icon)
+        except pygame.error:  # pragma: no cover - 无显示设备等情况
+            pass
+
+    @staticmethod
+    def _load_ico_surface(path: Path) -> Optional[pygame.Surface]:
+        """从 ICO 文件里取出最大的一帧；内嵌 PNG 时直接交给 pygame 解码。
+
+        :param path: ICO 文件路径
+        :return: 解码后的图标，失败时返回 ``None``
+        :rtype: Optional[pygame.Surface]
+        """
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read()
+            reserved, kind, count = struct.unpack_from("<HHH", data, 0)
+            if reserved != 0 or kind != 1 or count <= 0:
+                return None
+            best_area, best_size, best_offset = 0, 0, 0
+            for index in range(count):
+                width, height, _colors, _res, _planes, _bpp, size, offset = (
+                    struct.unpack_from("<BBBBHHII", data, 6 + index * 16))
+                area = (width or 256) * (height or 256)
+                if area > best_area:
+                    best_area, best_size, best_offset = area, size, offset
+            payload = data[best_offset:best_offset + best_size]
+            if payload[:8] != b"\x89PNG\r\n\x1a\n":
+                return None
+            return pygame.image.load(io.BytesIO(payload))
+        except (OSError, struct.error, ValueError, pygame.error):
+            return None
+
+    @staticmethod
+    def _load_icon_fallback() -> Optional[pygame.Surface]:
+        """ICO 解码失败时的备用图标（``assets/icon.png``）。"""
+        fallback = ASSET_DIR / "icon.png"
+        try:
+            if fallback.is_file():
+                return pygame.image.load(str(fallback))
+        except (OSError, pygame.error):
+            pass
+        return None
 
     def _recompute_view(self) -> None:
         """根据当前窗口尺寸重算逻辑画面的缩放与居中位置。"""
@@ -323,12 +407,26 @@ class Game:
     # ================================================================== #
     # 生命周期
     # ================================================================== #
+    def param(self, key: str, default: float) -> float:
+        """读取一个可热改参数（调试系统未启用时即返回默认值）。
+
+        :param key: 参数名，如 ``ink.max``
+        :type key: str
+        :param default: 默认值
+        :type default: float
+        :return: 当前参数值
+        :rtype: float
+        """
+        return self.dev.param(key, default)
+
     def run(self) -> None:
         """游戏主循环：处理输入 → 推进逻辑 → 绘制 → 交换缓冲。"""
         while self.running:
-            dt = min(0.05, self.clock.tick(FPS) / 1000.0)
+            raw_dt = min(0.05, self.clock.tick(FPS) / 1000.0)
             self._handle_events()
-            self._update(dt)
+            self.dev.update(raw_dt)
+            if not self.dev.paused:
+                self._update(raw_dt * self.dev.logic_scale())
             self._draw()
             self._present()
         self.sound.stop_swish()
@@ -337,8 +435,8 @@ class Game:
     def _reset_round(self) -> None:
         """清空上一局的所有实体与数值，准备新的一局。"""
         self.play_time = 0.0
-        self.eco = ECO_MAX
-        self.ink = INK_START
+        self.eco = min(self.param("eco.start", ECO_MAX), self.param("eco.max", ECO_MAX))
+        self.ink = min(self.param("ink.start", INK_START), self.param("ink.max", INK_MAX))
         self.score = 0
         self.brush = BRUSH_IMP
         self.imps = []
@@ -351,7 +449,7 @@ class Game:
         self.hint = None
         self.stroke_points = []
         self.mouse_down = False
-        self.mote_timer = MOTE_SPAWN_INTERVAL
+        self.mote_timer = self.param("orb.interval", MOTE_SPAWN_INTERVAL)
         self.erosion_timer = 0.0
         self.erosion_started = False
         self.used_hints = set()
@@ -372,6 +470,7 @@ class Game:
         self.crack_points = []
         self.merge_used = False
         self.heart_level = 0.0
+        self.slow_audio_cd = 0.0
         self.flare_timer = 0.0
         self.outro_mode = None
         self.outro_timer = 0.0
@@ -387,18 +486,29 @@ class Game:
         self._show_hint("intro", "画一笔，造一只墨灵。它自己会找光。")
         # 每局随机安排一个纸面事件：落朱（大朱砂）或纸裂（折痕）
         self.event_kind = self.rng.choice((EVENT_LURE, EVENT_CRACK))
-        self.event_time = self.rng.uniform(EVENT_TIME_MIN, EVENT_TIME_MAX)
-        self.event_duration = self.rng.uniform(EVENT_DURATION_MIN, EVENT_DURATION_MAX)
+        configured_time = self.param("event.time", 0.0)
+        if configured_time > 0.0:
+            self.event_time = configured_time
+        else:
+            self.event_time = self.rng.uniform(EVENT_TIME_MIN, EVENT_TIME_MAX)
+        configured_duration = self.param("event.duration", 0.0)
+        if configured_duration > 0.0:
+            self.event_duration = configured_duration
+        else:
+            self.event_duration = self.rng.uniform(EVENT_DURATION_MIN, EVENT_DURATION_MAX)
         self.event_timer = 0.0
         self.event_warned = False
         self.event_active = False
         self.event_fired = False
         self.sound.update_heartbeat(0.0)
         center = pygame.math.Vector2(SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 - 20)
-        for index in range(3):
+        opening = min(3, int(self.param("orb.max", MOTE_LIMIT)))
+        for index in range(opening):
             angle = index * math.tau / 3.0 + math.pi / 6.0
             offset = pygame.math.Vector2(math.cos(angle), math.sin(angle)) * self.rng.uniform(46, 96)
-            self.motes.append(LightMote((center.x + offset.x, center.y + offset.y), self.rng))
+            mote = LightMote((center.x + offset.x, center.y + offset.y), self.rng)
+            self.dev.apply_spawn_params("orb", mote)
+            self.motes.append(mote)
         self.sound.stop_swish()
 
     def _goto_title(self) -> None:
@@ -414,6 +524,9 @@ class Game:
     def _handle_events(self) -> None:
         """分发 pygame 事件（鼠标坐标统一换算到 1280×720 的逻辑画面）。"""
         for event in pygame.event.get():
+            # 调试控制台打开时会吞掉键盘/文本/鼠标事件，避免误落笔
+            if self.dev.handle_event(event):
+                continue
             if event.type == pygame.QUIT:
                 self.running = False
             elif event.type == pygame.VIDEORESIZE:
@@ -425,6 +538,14 @@ class Game:
                     self.window = self._open_window((event.w, event.h))
                 self._recompute_view()
             elif event.type == pygame.KEYDOWN:
+                # 未开启调试指令时也给一次可见反馈，而不是毫无反应
+                if (not self.dev.enabled and "dev_off" not in self.used_hints
+                        and (event.key in (pygame.K_SLASH, pygame.K_KP_DIVIDE)
+                             or getattr(event, "unicode", "") in ("/", "／"))):
+                    self.used_hints.add("dev_off")
+                    self.dev.action(
+                        "调试指令未启用：请用 --dev 启动，或把 config.DEV_MODE 改成 True。"
+                    )
                 self._handle_keydown(event)
             elif event.type == pygame.MOUSEMOTION:
                 pos = self._window_to_logical(event.pos)
@@ -643,7 +764,8 @@ class Game:
         :return: 消耗的墨量
         :rtype: float
         """
-        return IMP_COST_BASE + min(IMP_COST_EXTRA_MAX, length * IMP_COST_PER_PX)
+        return (self.param("ink.spirit.cost", IMP_COST_BASE)
+                + min(IMP_COST_EXTRA_MAX, length * IMP_COST_PER_PX))
 
     def _commit_imp_stroke(self) -> None:
         """结算生灵笔：够长、有墨、未满员时，把笔迹变成墨灵。"""
@@ -655,7 +777,7 @@ class Game:
         # 露灵本就是「极短一点」，不受最短笔迹限制
         if kind != STROKE_DEW and length < IMP_MIN_STROKE_LEN:
             return
-        if len(self.imps) >= IMP_LIMIT:
+        if len(self.imps) >= int(self.param("spirit.max", IMP_LIMIT)):
             return
         cost = self._imp_cost(length)
         if cost > self.ink:
@@ -664,7 +786,8 @@ class Game:
         duration = max(0.05, self.play_time - self.stroke_started)
         imp = InkImp.from_stroke(points, duration, self.rng, kind=kind)
         imp.pos = pygame.math.Vector2(points[-1])
-        self.ink -= cost
+        self.dev.apply_spawn_params("spirit", imp)
+        self.ink = max(0.0, self.ink - cost)
         self.imps.append(imp)
         self.stats["imps"] += 1
         self.record_strokes.append((list(points), BRUSH_IMP))
@@ -700,6 +823,10 @@ class Game:
             return
         closed = polyline_is_closed(points)
         barrier = Barrier(points, closed=closed)
+        barrier.life = self.param("barrier.ttl", BARRIER_LIFETIME)
+        if closed:
+            barrier.hp = self.param("barrier.closed.hp", BARRIER_CLOSED_HP)
+        self.dev.apply_spawn_params("barrier", barrier)
         self.barriers.append(barrier)
         self.stats["barrier_len"] += barrier.length
         self.record_strokes.append((list(self.stroke_points), BRUSH_BARRIER))
@@ -714,12 +841,16 @@ class Game:
         :param pos: 落点坐标
         :type pos: Tuple[float, float]
         """
-        if self.ink < BAIT_COST:
+        cost = self.param("ink.decoy.cost", BAIT_COST)
+        if self.ink < cost:
             return
         if len(self.baits) >= 6:
             return
-        self.ink -= BAIT_COST
-        self.baits.append(Bait(pos))
+        self.ink = max(0.0, self.ink - cost)
+        bait = Bait(pos, life=self.param("decoy.ttl", BAIT_LIFETIME),
+                    lure_radius=self.param("decoy.radius", BAIT_RADIUS))
+        self.dev.apply_spawn_params("decoy", bait)
+        self.baits.append(bait)
         self.stats["baits"] += 1
         self.sound.play("bait", 0.9)
         for _ in range(5):
@@ -760,12 +891,14 @@ class Game:
         :param near: 若给出，则在该点附近生成（用于开场三粒光点）
         :type near: Optional[Tuple[float, float]]
         """
-        if len(self.motes) >= MOTE_LIMIT:
+        if len(self.motes) >= int(self.param("orb.max", MOTE_LIMIT)):
             return
         position = self._find_free_spot(near)
         if position is None:
             return
-        self.motes.append(LightMote(position, self.rng))
+        mote = LightMote(position, self.rng)
+        self.dev.apply_spawn_params("orb", mote)
+        self.motes.append(mote)
 
     def _find_free_spot(self, near: Optional[Tuple[float, float]] = None) -> Optional[Tuple[float, float]]:
         """在活动区域内找一个尽量远离其它实体的点。
@@ -799,16 +932,20 @@ class Game:
 
     def _spawn_erosion(self) -> None:
         """在纸边生成一团墨蚀（滴蚀会从纸面上方滴落）。"""
-        if len(self.erosions) >= EROSION_LIMIT:
+        if len(self.erosions) >= int(self.param("corrosion.max", EROSION_LIMIT)):
             return
         pos = self._find_erosion_spot()
         if pos is None:
             return
         # 后期开始出现「滴蚀」：从纸上方滴下来，落地停一会儿再扩散
         form = EROSION_FORM_SLOW
-        if self.play_time >= EROSION_DRIP_START_TIME and self.rng.random() < EROSION_DRIP_CHANCE:
+        drop_ratio = self.param("corrosion.drop.ratio", EROSION_DRIP_CHANCE)
+        if self.play_time >= EROSION_DRIP_START_TIME and self.rng.random() < drop_ratio:
             form = EROSION_FORM_DRIP
-        erosion = InkErosion(pos, self.rng.uniform(28.0, 46.0), self.rng, form, self.play_rect)
+        radius = self.rng.uniform(self.param("corrosion.radius.min", 28.0),
+                                  self.param("corrosion.radius.max", 46.0))
+        erosion = InkErosion(pos, radius, self.rng, form, self.play_rect)
+        self.dev.apply_spawn_params("corrosion", erosion)
         self.erosions.append(erosion)
         self.sound.play("erosion", 0.7)
         self._show_hint("first_erosion", "画线挡住墨蚀。")
@@ -862,9 +999,11 @@ class Game:
         """
         self.play_time += dt
         # ---- 墨池自然恢复 ----
-        self.ink = min(INK_MAX, self.ink + INK_REGEN * dt)
+        self.ink = min(self.param("ink.max", INK_MAX),
+                       self.ink + self.param("ink.regen", INK_REGEN) * dt)
         # ---- 生态值随时间缓慢流失 ----
-        self.eco = max(0.0, self.eco - ECO_DECAY * dt)
+        self.eco = max(0.0, self.eco - self.param("eco.decay", ECO_DECAY) * dt)
+        self.slow_audio_cd = max(0.0, self.slow_audio_cd - dt)
 
         # ---- 胜负演出期间只更新演出 ----
         if self.outro_mode is not None:
@@ -878,7 +1017,7 @@ class Game:
         self.mote_timer -= dt
         if self.mote_timer <= 0.0:
             self._spawn_mote()
-            self.mote_timer = MOTE_SPAWN_INTERVAL + self.rng.uniform(-0.3, 0.3)
+            self.mote_timer = self.param("orb.interval", MOTE_SPAWN_INTERVAL) + self.rng.uniform(-0.3, 0.3)
 
         # ---- 墨蚀登场与后续增援 ----
         if not self.erosion_started:
@@ -889,15 +1028,20 @@ class Game:
                 self.erosion_timer = EROSION_SPAWN_INTERVAL
         else:
             self.erosion_timer -= dt
-            if self.erosion_timer <= 0.0 and len(self.erosions) < EROSION_LIMIT:
+            if self.erosion_timer <= 0.0 and len(self.erosions) < int(
+                    self.param("corrosion.max", EROSION_LIMIT)):
                 self._spawn_erosion()
-                interval = EROSION_SPAWN_INTERVAL
+                interval = self.param("corrosion.interval", EROSION_SPAWN_INTERVAL)
                 if self.play_time >= 120.0:      # 压力高潮：增援更快
                     interval *= 0.65
                 self.erosion_timer = interval
 
         # ---- 纸面事件：落朱 / 纸裂 ----
         self._update_event(dt)
+
+        # ---- /freeze：实体不再移动、攻击或吸收 ----
+        if self.dev.frozen:
+            return
 
         # ---- 30 秒之后的第二句提示 ----
         if self.play_time >= 42.0:
@@ -939,11 +1083,13 @@ class Game:
         self._record_residue(dt)
 
         # ---- 胜负判定 ----
+        score_target = int(self.param("game.score.target", WIN_SCORE))
+        round_time = self.param("game.time", ROUND_TIME)
         if self.eco <= 0.0:
             self._begin_outro("lose", "生态值归零")
-        elif self.score >= WIN_SCORE:
-            self._begin_outro("win", f"得分达到 {WIN_SCORE}")
-        elif self.play_time >= ROUND_TIME:
+        elif self.score >= score_target:
+            self._begin_outro("win", f"得分达到 {score_target}")
+        elif self.play_time >= round_time:
             self._begin_outro("win", "存活满 180 秒")
 
     def _update_outro(self, dt: float) -> None:
@@ -1039,8 +1185,12 @@ class Game:
         for imp in self.imps:
             if not imp.ate_this_frame or imp.last_eaten_pos is None:
                 continue
-            self.score += MOTE_SCORE
-            self.eco = min(ECO_MAX, self.eco + MOTE_ECO)
+            self.score += int(self.param("orb.score", MOTE_SCORE))
+            self.eco = min(self.param("eco.max", ECO_MAX),
+                           self.eco + self.param("eco.orb.gain", MOTE_ECO))
+            # 光点恢复的墨量可以在调试面板里改
+            gain = self.param("orb.ink.gain", MOTE_IMP_INK)
+            imp.ink = clamp(imp.ink + (gain - MOTE_IMP_INK), 0.0, IMP_INK_MAX)
             self.stats["motes"] += 1
             self.mote_points.append(imp.last_eaten_pos)
             self._spawn_eat_particles(imp.last_eaten_pos)
@@ -1111,8 +1261,8 @@ class Game:
                     continue
                 # 被吞：先进入 0.22 秒的紫黑包裹，爆墨动画等移除时再放
                 imp.consume()
-                self.eco = max(0.0, self.eco - EROSION_ECO_PENALTY)
-                self.sound.play("erosion", 0.5)
+                self.eco = max(0.0, self.eco - self.param("eco.spirit.loss", EROSION_ECO_PENALTY))
+                self.sound.play_spirit_kill(0.62)
 
     def _resolve_closed_barrier(self, barrier: Barrier, dt: float) -> None:
         """闭合屏障：圈内的墨蚀减速，并按「圈内墨蚀数量」磨掉屏障血量。
@@ -1133,10 +1283,15 @@ class Game:
                 continue
             inside += 1
             # 下一帧的速度计算会读到这个计时，把圈内速度压到 55%
+            was_slowed = erosion.slow_timer > 0.0
             erosion.slow_timer = 0.12
+            # 只在「刚被圈住」的那一下给一声「慢」，持续圈着不重复播报
+            if not was_slowed and self.slow_audio_cd <= 0.0:
+                self.sound.play_slow(0.5)
+                self.slow_audio_cd = 0.6
         if inside <= 0:
             return
-        barrier.hp -= BARRIER_CLOSED_DRAIN * inside * dt
+        barrier.hp -= self.param("barrier.closed.drain", BARRIER_CLOSED_DRAIN) * inside * dt
         if barrier.hp <= 0.0:
             barrier.hp = 0.0
             barrier.alive = False
@@ -1170,21 +1325,22 @@ class Game:
                 normal.x * cosine - normal.y * sine,
                 normal.x * sine + normal.y * cosine,
             )
-            erosion.bounce_cd = BARRIER_BOUNCE_COOLDOWN
+            erosion.bounce_cd = self.param("barrier.open.cooldown", BARRIER_BOUNCE_COOLDOWN)
             erosion.bounces += 1
             barrier.contacts += 1
-            self.sound.play("crack", 0.35)
+            self.sound.play_rebound(0.6)
             self._spawn_crumbs((erosion.pos.x, erosion.pos.y), 4)
 
             # 线被磨到极限：碎成墨屑（墨屑在 _cleanup 里统一补）
-            if barrier.contacts >= BARRIER_OPEN_BREAK_CONTACTS:
+            if barrier.contacts >= int(self.param("barrier.open.hits",
+                                                  BARRIER_OPEN_BREAK_CONTACTS)):
                 barrier.alive = False
                 self.sound.play("crack", 0.5)
                 self._show_hint("open_barrier_shatter", "线碎了——再画一道，或者干脆画成一个圈。")
                 break
 
             # 同一团墨蚀被弹开三次：直接消散，不扣生态
-            if erosion.bounces >= EROSION_BOUNCE_LIMIT:
+            if erosion.bounces >= int(self.param("bounce.count", EROSION_BOUNCE_LIMIT)):
                 erosion.alive = False
                 self._spawn_erosion_burst(erosion.pos)
                 self.sound.play("swallow", 0.5)
@@ -1243,6 +1399,9 @@ class Game:
         :type dt: float
         """
         if not self.event_kind:
+            return
+        # /set event.enabled 0 可以在本局禁掉纸面事件
+        if self.param("event.enabled", 1.0) <= 0.0:
             return
         if not self.event_active:
             if not self.event_warned and self.play_time >= self.event_time - EVENT_WARN_TIME:
@@ -1373,7 +1532,7 @@ class Game:
                 self._crack_distance(erosion.pos) < EVENT_CRACK_AFFECT_RADIUS * 2.0:
             factor *= EVENT_CRACK_FAST
         if erosion.slow_timer > 0.0:
-            factor *= BARRIER_CLOSED_SLOW
+            factor *= self.param("barrier.closed.slow", BARRIER_CLOSED_SLOW)
         erosion.speed = erosion.base_speed * factor
 
     def _update_heartbeat(self, dt: float) -> None:
@@ -1435,12 +1594,14 @@ class Game:
         """
         if self.merge_used or first.ink < MERGE_INK_THRESHOLD or second.ink < MERGE_INK_THRESHOLD:
             return
+        if self.param("merge.enabled", 1.0) <= 0.0:
+            return
         if first.pos.distance_to(second.pos) > IMP_SWIM_RADIUS:
             return
         if not any(mote.alive and first.pos.distance_to(mote.pos) < MERGE_MOTE_RADIUS
                    for mote in self.motes):
             return
-        if self.rng.random() >= MERGE_CHANCE_PER_SEC * dt:
+        if self.rng.random() >= self.param("merge.chance", MERGE_CHANCE_PER_SEC) * dt:
             return
         self.merge_used = True
         merged = InkImp.merged(first, second, self.rng)
@@ -1698,7 +1859,9 @@ class Game:
         else:
             self._draw_world()
             self._draw_hud()
-        self._draw_cursor()
+        if not self.dev.open:
+            self._draw_cursor()
+        self.dev.draw(self.screen)
 
     # ------------------------------------------------------------------ #
     # 绘制：对局
@@ -1812,7 +1975,8 @@ class Game:
         points = [(int(p[0]), int(p[1])) for p in self.stroke_points]
         if self.stroke_brush == BRUSH_IMP:
             cost = self._imp_cost(polyline_length(self.stroke_points))
-            can_afford = cost <= self.ink and len(self.imps) < IMP_LIMIT
+            can_afford = cost <= self.ink and len(self.imps) < int(
+                self.param("spirit.max", IMP_LIMIT))
             color = INK if can_afford else VERMILION
             width = 4
         else:
@@ -1833,7 +1997,7 @@ class Game:
         # ---- 生态条（左） ----
         eco_rect = pygame.Rect(56, 62, 300, 7)
         pygame.draw.rect(self.screen, blend(PAPER, INK, 0.20), eco_rect, 1)
-        ratio = clamp(self.eco / ECO_MAX, 0.0, 1.0)
+        ratio = clamp(self.eco / max(1.0, self.param("eco.max", ECO_MAX)), 0.0, 1.0)
         eco_color = VERMILION if self.eco < 30.0 else INK
         pygame.draw.rect(self.screen, eco_color,
                          pygame.Rect(eco_rect.x + 1, eco_rect.y + 1,
@@ -1849,7 +2013,7 @@ class Game:
         # ---- 墨池（右） ----
         ink_rect = pygame.Rect(SCREEN_WIDTH - 56 - 300, 62, 300, 7)
         pygame.draw.rect(self.screen, blend(PAPER, INK, 0.20), ink_rect, 1)
-        ink_ratio = clamp(self.ink / INK_MAX, 0.0, 1.0)
+        ink_ratio = clamp(self.ink / max(1.0, self.param("ink.max", INK_MAX)), 0.0, 1.0)
         pygame.draw.rect(self.screen, INK,
                          pygame.Rect(ink_rect.x + 1, ink_rect.y + 1,
                                      int((ink_rect.width - 2) * ink_ratio), ink_rect.height - 2))
@@ -1859,10 +2023,11 @@ class Game:
                         blend(PAPER, INK, 0.5))
 
         # ---- 中央时间与得分 ----
-        remaining = max(0.0, ROUND_TIME - self.play_time)
+        remaining = max(0.0, self.param("game.time", ROUND_TIME) - self.play_time)
         self.fonts.draw(self.screen, self._format_clock(remaining),
                         (SCREEN_WIDTH / 2, 40), 30, INK, anchor="midtop")
-        self.fonts.draw(self.screen, f"得分 {self.score} / {WIN_SCORE}",
+        score_target = int(self.param("game.score.target", WIN_SCORE))
+        self.fonts.draw(self.screen, f"得分 {self.score} / {score_target}",
                         (SCREEN_WIDTH / 2, 78), 14, blend(PAPER, INK, 0.65), anchor="midtop")
 
         # ---- 底部笔栏 ----
@@ -1870,7 +2035,7 @@ class Game:
 
         # ---- 右上角的小统计 ----
         self.fonts.draw(self.screen,
-                        f"墨灵 {len(self.imps)}/{IMP_LIMIT} · 墨蚀 {len(self.erosions)}",
+                        f"墨灵 {len(self.imps)}/{int(self.param('spirit.max', IMP_LIMIT))} · 墨蚀 {len(self.erosions)}",
                         (SCREEN_WIDTH - 56, SCREEN_HEIGHT - 108), 12,
                         blend(PAPER, INK, 0.45), anchor="topright")
         # ---- 右下角极淡的版本号（印章式） ----
@@ -1904,10 +2069,11 @@ class Game:
         :rtype: bool
         """
         if brush == BRUSH_IMP:
-            return len(self.imps) < IMP_LIMIT and self.ink >= IMP_COST_BASE
+            return (len(self.imps) < int(self.param("spirit.max", IMP_LIMIT))
+                    and self.ink >= self.param("ink.spirit.cost", IMP_COST_BASE))
         if brush == BRUSH_BARRIER:
             return self.ink > 1.0
-        return self.ink >= BAIT_COST
+        return self.ink >= self.param("ink.decoy.cost", BAIT_COST)
 
     # ------------------------------------------------------------------ #
     # 绘制：标题
@@ -1957,8 +2123,10 @@ class Game:
         self.fonts.draw(self.screen, "拖动窗口边缘可调整大小 · 最大化即全屏",
                         (center_x, SCREEN_HEIGHT / 2 + 172), 15,
                         INK, anchor="center", alpha=int(70 + 110 * pulse))
-        self.fonts.draw(self.screen,
-                        "1 / 2 / 3 切换画笔    ·    右键取消这一笔    ·    窗口可自由缩放    ·    ESC 退出",
+        controls = "1 / 2 / 3 切换画笔    ·    右键取消这一笔    ·    窗口可自由缩放    ·    ESC 退出"
+        if self.dev.enabled:
+            controls = "1 / 2 / 3 切换画笔    ·    右键取消这一笔    ·    / 调试指令    ·    ESC 退出"
+        self.fonts.draw(self.screen, controls,
                         (center_x, SCREEN_HEIGHT - 74), 13,
                         blend(PAPER, INK, 0.45), anchor="center")
         self.fonts.draw(self.screen, f"墨生 v{VERSION}", (SCREEN_WIDTH - 28, SCREEN_HEIGHT - 22), 12,
@@ -1978,8 +2146,8 @@ class Game:
         pygame.draw.line(self.screen, blend(PAPER, INK, 0.30), (96, 178), (286, 178), 1)
 
         stats = [
-            ("得分", f"{self.score} / {WIN_SCORE}"),
-            ("存活", self._format_clock(min(self.play_time, ROUND_TIME))),
+            ("得分", f"{self.score} / {int(self.param('game.score.target', WIN_SCORE))}"),
+            ("存活", self._format_clock(min(self.play_time, self.param("game.time", ROUND_TIME)))),
             ("造灵", f"{int(self.stats['imps'])} 只"),
             ("光点", f"{int(self.stats['motes'])} 粒"),
             ("屏障", f"{int(self.stats['barrier_len'])} px"),

@@ -6,9 +6,10 @@
     .venv\\Scripts\\python.exe build.py --keep      # 不清空已有 release 目录，直接覆盖
 
 输出目录 release\\ 每次都会先被清空（除非指定 --keep），其中：
-    InkElf.exe            主程序
+    InkElf.exe            主程序（图标内嵌 assets\\mo-sheng.ico）
     library.zip           打包后的 Python 模块
     pygame\\              pygame 运行库（真实目录，连同其 DLL）
+    assets\\              运行时素材（窗口图标、外部音效采样）
     *.pyd / *.dll         扩展模块与随包 DLL
     LICENSE*              许可证文本
 
@@ -22,6 +23,7 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import stat
 import sys
 from pathlib import Path
 
@@ -33,6 +35,13 @@ RELEASE = ROOT / "release"
 APP_NAME = "InkElf"
 APP_VERSION = "0.2.0"
 APP_DESCRIPTION = "InkElf - 水墨风窗口化小游戏"
+
+# 打包进 exe 资源段的程序图标（Windows 资源管理器、任务栏、快捷方式都取它）。
+ICON = ROOT / "assets" / "mo-sheng.ico"
+
+# 运行期从 assets/audio 加载的外部音效采样；打包时复制到 release/assets/audio，
+# 缺少时游戏会自动退回合成音（与 src/inkelf/sound.py 的登记表对应）。
+EXTERNAL_AUDIO = ("eat-light.wav", "ms-kill-sp.wav", "rebound.wav", "slow.wav")
 
 # 未被游戏使用、但可能被 py2exe 顺带扫描进来的模块；
 # pygame 也不进 zip，理由见文件开头的说明。
@@ -70,19 +79,65 @@ def check_environment() -> None:
             "当前解释器没有安装 py2exe，请先执行：\n"
             r"    .venv\Scripts\python.exe -m pip install py2exe"
         )
+    if not ICON.is_file():
+        raise SystemExit(f"找不到程序图标：{ICON}")
+    with ICON.open("rb") as fh:
+        magic = fh.read(4)
+    if magic != b"\x00\x00\x01\x00":
+        raise SystemExit(
+            f"程序图标不是有效的 .ico 文件（前 4 字节应为 00 00 01 00）：{ICON}"
+        )
     print(f"解释器：{sys.executable}")
     print(f"Python ：{sys.version.split()[0]}")
     print(f"pygame ：{_pygame_dir()}")
+    print(f"图标   ：{ICON}")
+
+
+def _make_writable(path: Path) -> None:
+    """清除文件/目录的只读属性。
+
+    ``shutil.copy2`` 会把源文件的只读位一起复制过来；带只读位的文件之后
+    既不能被覆盖，也不能被 ``shutil.rmtree`` 删除（Windows 报 WinError 5）。
+    """
+    try:
+        path.chmod(path.stat().st_mode | stat.S_IWRITE)
+    except OSError:
+        pass
+
+
+def _make_tree_writable(root: Path) -> None:
+    """递归清除目录下所有文件与子目录的只读属性。"""
+    if not root.exists():
+        return
+    for item in root.rglob("*"):
+        if item.is_file():
+            _make_writable(item)
+
+
+def _rmtree_error(func, path, _exc) -> None:
+    """``shutil.rmtree`` 删到只读文件时，先清掉只读位再重试。"""
+    target = Path(path)
+    _make_writable(target)
+    if target.is_dir():
+        try:
+            target.chmod(target.stat().st_mode | stat.S_IWRITE)
+        except OSError:
+            pass
+    func(path)
 
 
 def clean_release() -> None:
-    """清空 release 目录，且只允许清空项目根目录下的 release。"""
+    """清空 release 目录，且只允许清空项目根目录下的 release。
+
+    旧产物里的文件可能带只读位（例如从只读的 ``assets/mo-sheng.ico``
+    复制过来的图标），直接删除会抛 PermissionError，这里顺带清掉只读位。
+    """
     if not RELEASE.exists():
         return
     target = RELEASE.resolve()
     if target == ROOT.resolve() or ROOT.resolve() not in target.parents:
         raise SystemExit(f"拒绝清空不安全的目录：{target}")
-    shutil.rmtree(target)
+    shutil.rmtree(target, onexc=_rmtree_error)
 
 
 def run_freeze(console: bool) -> None:
@@ -93,6 +148,8 @@ def run_freeze(console: bool) -> None:
         "script": str(ENTRY),
         "dest_base": APP_NAME,
         "version_info": VERSION_INFO,
+        # 资源段图标：id 取 1，Windows 默认用它作为 exe 的显示图标。
+        "icon_resources": [(1, str(ICON))],
     }
     options = {
         "dist_dir": str(RELEASE),
@@ -135,11 +192,13 @@ def copy_pygame_package() -> int:
         ignore=shutil.ignore_patterns(*_PYGAME_SKIP),
         dirs_exist_ok=True,
     )
+    _make_tree_writable(target)
 
     # 同时把 DLL 复制一份到 exe 同目录，作为 Windows 搜索路径的兜底。
     dll_count = 0
     for dll in sorted(target.glob("*.dll")):
         shutil.copy2(dll, RELEASE / dll.name)
+        _make_writable(RELEASE / dll.name)
         dll_count += 1
 
     # 随包附带许可证文本（pygame 为 LGPL 2.1，再分发时需要保留）。
@@ -147,7 +206,43 @@ def copy_pygame_package() -> int:
         source_file = ROOT / name
         if source_file.is_file():
             shutil.copy2(source_file, RELEASE / name)
+            _make_writable(RELEASE / name)
     return dll_count
+
+
+def copy_runtime_assets() -> int:
+    """把窗口图标与外部音效等运行期资源放到 exe 旁边。
+
+    打包后 :mod:`inkelf.config` 以 exe 所在目录为项目根目录：
+
+    * 窗口与任务栏图标在运行时从 ``assets/mo-sheng.ico`` 读取，所以这里
+      要把它（连同备用的 ``icon.png``）一起复制过去；
+    * ``assets/audio`` 里的四个采样会在启动时被加载，复制过去 exe 才能
+      用真实采样；缺少时游戏会自动退回合成音。
+
+    :return: 复制的资源文件数量
+    :rtype: int
+    """
+    assets = RELEASE / "assets"
+    assets.mkdir(parents=True, exist_ok=True)
+    audio = assets / "audio"
+    audio.mkdir(parents=True, exist_ok=True)
+    count = 0
+    for name in ("mo-sheng.ico", "icon.png"):
+        source_file = ROOT / "assets" / name
+        if source_file.is_file():
+            shutil.copy2(source_file, assets / name)
+            # assets/mo-sheng.ico 常带只读属性，不处理的话 release 里的副本
+            # 也是只读的，下次打包清空 release 会报 PermissionError。
+            _make_writable(assets / name)
+            count += 1
+    for name in EXTERNAL_AUDIO:
+        source_file = ROOT / "assets" / "audio" / name
+        if source_file.is_file():
+            shutil.copy2(source_file, audio / name)
+            _make_writable(audio / name)
+            count += 1
+    return count
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -166,12 +261,15 @@ def main(argv: list[str] | None = None) -> int:
     else:
         clean_release()
         RELEASE.mkdir(parents=True, exist_ok=True)
+    # --keep 时旧产物里可能残留只读文件，先统一放开，避免后面覆盖失败。
+    _make_tree_writable(RELEASE)
 
     print("[2/4] py2exe 正在收集模块并生成 exe（可能需要一两分钟）……")
     run_freeze(console=args.console)
 
-    print("[3/4] 复制 pygame 运行库（真实目录）、DLL 与许可证……")
+    print("[3/4] 复制 pygame 运行库（真实目录）、DLL、图标、音效与许可证……")
     dll_count = copy_pygame_package()
+    asset_count = copy_runtime_assets()
 
     print("[4/4] 打包完成：")
     exe = RELEASE / f"{APP_NAME}.exe"
@@ -182,6 +280,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  可执行文件：{exe}（{exe.stat().st_size / 1024 / 1024:.1f} MB）")
     print(f"  目录总大小：{total / 1024 / 1024:.1f} MB")
     print(f"  随包 pygame：{RELEASE / 'pygame'}（含 {dll_count} 个 DLL）")
+    print(f"  随包素材：{RELEASE / 'assets'}（{asset_count} 个文件，含音效采样）")
     print("  双击 InkElf.exe 即可运行；结果地图会导出到 release\\exports\\。")
     return 0
 
