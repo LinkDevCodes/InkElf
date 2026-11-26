@@ -9,8 +9,21 @@ import math
 import random
 from typing import (
     List,
+    Optional,
     Sequence,
     Tuple,
+)
+
+from .config import (
+    STROKE_DEW,
+    STROKE_DEW_LEN,
+    STROKE_LOOP,
+    STROKE_LOOP_GAP_MAX,
+    STROKE_LOOP_GAP_RATIO,
+    STROKE_LOOP_MIN_LEN,
+    STROKE_THORN,
+    STROKE_THORN_TURNS,
+    STROKE_WANDER,
 )
 
 def clamp(value: float, low: float, high: float) -> float:
@@ -199,6 +212,106 @@ def stroke_curvature(points: Sequence[Sequence[float]]) -> float:
     mean_delta = sum(angles) / len(angles)
     # 平均每段转 30° 已算很弯，故用 0.52rad 作为归一化基准
     return clamp(mean_delta / 0.52, 0.0, 1.0)
+
+
+def path_turn_stats(points: Sequence[Sequence[float]]) -> Tuple[float, int]:
+    """统计折线的转弯情况。
+
+    :param points: 折线的点序列
+    :type points: Sequence[Sequence[float]]
+    :return: ``(总转角弧度, 明显折点数)``；明显折点指单次转角超过 0.6 弧度
+    :rtype: Tuple[float, int]
+    """
+    if len(points) < 3:
+        return 0.0, 0
+    total = 0.0
+    sharp = 0
+    prev_angle: float = 0.0
+    has_prev = False
+    for i in range(1, len(points)):
+        dx = points[i][0] - points[i - 1][0]
+        dy = points[i][1] - points[i - 1][1]
+        if abs(dx) + abs(dy) < 1e-6:
+            continue
+        angle = math.atan2(dy, dx)
+        if has_prev:
+            delta = (angle - prev_angle + math.pi) % math.tau - math.pi
+            total += abs(delta)
+            if abs(delta) > 0.6:
+                sharp += 1
+        prev_angle = angle
+        has_prev = True
+    return total, sharp
+
+
+def classify_stroke(points: Sequence[Sequence[float]]) -> str:
+    """根据一笔的形状判定笔势：游 / 环 / 露 / 棘。
+
+    规则与 proposal.md「四笔势」一致，并且刻意留了容错：拿不准时判成
+    「游灵」，避免玩家觉得识别很玄。
+
+    * 近似闭合的圈 → 环灵；
+    * 极短的一点 → 露灵；
+    * 方向变化多、折点明显 → 棘灵；
+    * 其余 → 游灵。
+
+    :param points: 一笔的轨迹点
+    :type points: Sequence[Sequence[float]]
+    :return: 笔势常量（``STROKE_*``）
+    :rtype: str
+    """
+    if len(points) < 2:
+        return STROKE_DEW
+    length = polyline_length(points)
+    if length < STROKE_DEW_LEN:
+        return STROKE_DEW
+
+    total_turn, sharp = path_turn_stats(points)
+    first, last = points[0], points[-1]
+    gap = math.hypot(last[0] - first[0], last[1] - first[1])
+    closed = (length >= STROKE_LOOP_MIN_LEN
+              and gap <= min(STROKE_LOOP_GAP_MAX, length * STROKE_LOOP_GAP_RATIO)
+              and total_turn >= 1.5)
+    if closed:
+        return STROKE_LOOP
+    if sharp >= STROKE_THORN_TURNS:
+        return STROKE_THORN
+    return STROKE_WANDER
+
+
+def segment_intersection(
+    a1: Sequence[float],
+    b1: Sequence[float],
+    a2: Sequence[float],
+    b2: Sequence[float],
+) -> Optional[Tuple[float, float]]:
+    """求两条线段的交点（纸裂判定用）。
+
+    :param a1: 第一条线段起点
+    :type a1: Sequence[float]
+    :param b1: 第一条线段终点
+    :type b1: Sequence[float]
+    :param a2: 第二条线段起点
+    :type a2: Sequence[float]
+    :param b2: 第二条线段终点
+    :type b2: Sequence[float]
+    :return: 交点坐标；不相交时返回 ``None``
+    :rtype: Optional[Tuple[float, float]]
+    """
+    rx = b1[0] - a1[0]
+    ry = b1[1] - a1[1]
+    sx = b2[0] - a2[0]
+    sy = b2[1] - a2[1]
+    denom = rx * sy - ry * sx
+    if abs(denom) < 1e-9:
+        return None
+    qx = a2[0] - a1[0]
+    qy = a2[1] - a1[1]
+    t = (qx * sy - qy * sx) / denom
+    u = (qx * ry - qy * rx) / denom
+    if -1e-6 <= t <= 1.0 + 1e-6 and -1e-6 <= u <= 1.0 + 1e-6:
+        return (a1[0] + rx * t, a1[1] + ry * t)
+    return None
 
 
 def jitter_point(p: Sequence[float], amount: float, rng: random.Random) -> Tuple[float, float]:

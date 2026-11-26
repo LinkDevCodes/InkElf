@@ -13,4 +13,4 @@
 运行 ``python src/main.py`` 即可开始游戏。
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

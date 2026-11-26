@@ -23,27 +23,60 @@ from .config import (
     BARRIER_HP_DPS,
     BARRIER_NODE_HP,
     EROSION_COLOR,
+    EROSION_DRIP_FALL_SPEED,
+    EROSION_DRIP_LAND_TIME,
+    EROSION_FORM_DRIP,
+    EROSION_FORM_SLOW,
     HINT_LIFETIME,
     IMP_BASE_SPEED_FAST,
     IMP_BASE_SPEED_SLOW,
+    IMP_DEW_LIFETIME_FACTOR,
+    IMP_DEW_RADIUS_FACTOR,
+    IMP_DEW_SPEED_FACTOR,
     IMP_EXHAUSTED_INK,
     IMP_INK_MAX,
+    IMP_LOOP_PATROL_RADIUS,
+    IMP_LOOP_PERCEPTION_FACTOR,
+    IMP_LOOP_SPEED_FACTOR,
     IMP_LONG_STROKE_LEN,
     IMP_MIN_STROKE_LEN,
+    IMP_PATROL_SPEED_FACTOR,
     IMP_PERCEPTION_MAX,
     IMP_PERCEPTION_MIN,
+    IMP_THORN_PAUSE_INTERVAL,
+    IMP_THORN_PAUSE_TIME,
+    IMP_THORN_RESIST_TIME,
+    IMP_THORN_SPEED_FACTOR,
     INK,
     MOTE_IMP_INK,
     MOTE_LIFETIME,
     PAPER,
+    RESIDUE_INK_LIFE,
+    RESIDUE_STAIN_LIFE,
     SCREEN_HEIGHT,
     SCREEN_WIDTH,
+    STROKE_DEW,
+    STROKE_LOOP,
+    STROKE_THORN,
+    STROKE_WANDER,
     VERMILION,
+    BAIT_LIFETIME,
+    EROSION_DRIP_FALL_SPEED,
+    EROSION_DRIP_LAND_TIME,
+    EROSION_MOTE_GROW,
+    IMP_CONTEST_PAUSE,
+    IMP_SEPARATION_DIST,
+    IMP_SWIM_RADIUS,
+    IMP_SWIM_STEER,
+    IMP_SWIM_TIME,
+    RESIDUE_BARRIER_BONUS,
+    RESIDUE_BONUS_RADIUS,
 )
 
 from .utils import (
     blend,
     clamp,
+    classify_stroke,
     lerp,
     point_segment_distance,
     polyline_length,
@@ -65,9 +98,12 @@ IMP_STATE_SEEK: str = "seek"
 IMP_STATE_FLEE: str = "flee"
 IMP_STATE_CONFUSED: str = "confused"
 IMP_STATE_EXHAUSTED: str = "exhausted"
+IMP_STATE_PATROL: str = "patrol"
 
-#: 墨灵出生时浮出的小墨字，按特质挑选
-IMP_GLYPHS: Tuple[str, str, str, str] = ("游", "疾", "缠", "厚")
+#: 墨灵诞生时浮出的字：四笔势各一个字；合墨的墨灵浮「合」
+IMP_GLYPHS: Tuple[str, str, str, str] = (STROKE_WANDER, STROKE_LOOP, STROKE_DEW, STROKE_THORN)
+#: 合墨后的墨灵种类名（不是笔势，只用于展示与统计）
+IMP_KIND_MERGED: str = "合"
 
 
 class InkImp:
@@ -90,6 +126,7 @@ class InkImp:
         curvature: float,
         density: float,
         rng: random.Random,
+        kind: str = STROKE_WANDER,
     ) -> None:
         self.rng = rng
         self.pos = pygame.math.Vector2(pos)
@@ -126,15 +163,43 @@ class InkImp:
         #: 本帧吃掉的光点位置（供游戏层记分、生成粒子与生态图）
         self.last_eaten_pos: Optional[Tuple[float, float]] = None
 
-        # ---- 诞生的那一瞬间要浮出一个字 ----
-        if size_norm > 0.68:
-            self.glyph = "厚"
-        elif self.curvature > 0.62:
-            self.glyph = "缠"
-        elif size_norm < 0.28:
-            self.glyph = "疾"
-        else:
-            self.glyph = "游"
+        # ---- 笔势决定个性（在基础属性算完之后统一调整） ----
+        self.kind: str = kind if kind in IMP_GLYPHS else STROKE_WANDER
+        if self.kind == STROKE_LOOP:
+            self.speed *= IMP_LOOP_SPEED_FACTOR
+            self.perception *= IMP_LOOP_PERCEPTION_FACTOR
+        elif self.kind == STROKE_DEW:
+            self.radius *= IMP_DEW_RADIUS_FACTOR
+            self.eat_radius = self.radius * 0.85
+            self.speed *= IMP_DEW_SPEED_FACTOR
+            self.lifetime *= IMP_DEW_LIFETIME_FACTOR
+        elif self.kind == STROKE_THORN:
+            self.speed *= IMP_THORN_SPEED_FACTOR
+        # 寿命变了，墨量消耗速率要跟着重算
+        self.ink_drain = self.ink / max(1.0, self.lifetime)
+        #: 纸面事件（纸裂）用的基准速度；游戏层会临时改写 ``speed``
+        self.base_speed: float = self.speed
+        #: 诞生时浮出的字（游 / 环 / 露 / 棘）
+        self.glyph: str = self.kind
+
+        # ---- 互动与演出用的小状态 ----
+        #: 环灵巡逻的圆心与半径
+        self.patrol_center: pygame.math.Vector2 = self.pos.copy()
+        self.patrol_angle: float = rng.uniform(0.0, math.tau)
+        self.patrol_radius: float = rng.uniform(*IMP_LOOP_PATROL_RADIUS)
+        #: 棘灵走走停停：moving 为 False 时原地停顿
+        self.moving: bool = True
+        self.pause_phase: float = 0.0
+        #: 被墨蚀碰到后的抵抗倒计时（棘灵专用，1 秒内不会被吞）
+        self.resist_timer: float = 0.0
+        #: 露灵吃掉光点时炸开朱红的标记，由游戏层读取
+        self.flare_this_frame: bool = False
+        self.flare_pos: Optional[Tuple[float, float]] = None
+        #: 并游计时与合墨时的光晕
+        self.swim_timer: float = 0.0
+        self.merge_glow: float = 0.0
+        #: 低生态时尾迹会变短，由游戏层每帧调整
+        self.trail_limit: int = 26
 
     # ------------------------------------------------------------------ #
     # 构造
@@ -145,6 +210,7 @@ class InkImp:
         points: Sequence[Sequence[float]],
         draw_duration: float,
         rng: random.Random,
+        kind: Optional[str] = None,
     ) -> "InkImp":
         """根据一笔画出的轨迹创建墨灵。
 
@@ -156,12 +222,17 @@ class InkImp:
         * 画得慢 → 墨浓、寿命长、墨量多；
         * 画得快 → 墨淡、寿命短、消耗低。
 
+        笔势（游 / 环 / 露 / 棘）不传时由 :func:`inkelf.utils.classify_stroke`
+        根据轨迹形状自动判定。
+
         :param points: 笔迹点序列
         :type points: Sequence[Sequence[float]]
         :param draw_duration: 这一笔花费的时间（秒）
         :type draw_duration: float
         :param rng: 随机数发生器
         :type rng: random.Random
+        :param kind: 笔势（``STROKE_*``）；``None`` 表示自动识别
+        :type kind: Optional[str]
         :return: 新生的墨灵
         :rtype: InkImp
         """
@@ -170,8 +241,10 @@ class InkImp:
         px_per_second = stroke_len / max(0.08, draw_duration)
         density = clamp(1.0 - px_per_second / 1500.0, 0.22, 1.0)
         head = points[-1] if points else (SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2)
+        if not kind:
+            kind = classify_stroke(points)
         # 稍微从笔尖往里挪一点，让墨灵「从笔迹里浮出来」
-        return cls(head, stroke_len, curvature, density, rng)
+        return cls(head, stroke_len, curvature, density, rng, kind)
 
     # ------------------------------------------------------------------ #
     # 状态
@@ -204,6 +277,40 @@ class InkImp:
     # ------------------------------------------------------------------ #
     # 每帧更新
     # ------------------------------------------------------------------ #
+    @classmethod
+    def merged(cls, first: "InkImp", second: "InkImp", rng: random.Random) -> "InkImp":
+        """合墨：两只墨量都很足的墨灵融合成一只更大的「合灵」。
+
+        proposal.md 里这是稀有事件：每局最多一次，融合后体型更大、
+        吃光判定更宽、寿命取平均、速度略慢。
+
+        :param first: 第一只墨灵
+        :type first: InkImp
+        :param second: 第二只墨灵
+        :type second: InkImp
+        :param rng: 随机数发生器
+        :type rng: random.Random
+        :return: 融合后的墨灵
+        :rtype: InkImp
+        """
+        middle = (first.pos + second.pos) * 0.5
+        stroke_len = max(first.stroke_len, second.stroke_len) * 1.15
+        curvature = (first.curvature + second.curvature) * 0.5
+        density = max(first.density, second.density)
+        merged = cls(middle, stroke_len, curvature, density, rng, STROKE_WANDER)
+        # 合灵的体型与判定都比普通墨灵大一圈
+        merged.radius = max(first.radius, second.radius) * 1.35
+        merged.eat_radius = merged.radius * 1.05
+        merged.lifetime = (first.lifetime + second.lifetime) * 0.5
+        merged.speed = min(first.speed, second.speed) * 0.92
+        merged.ink = max(first.ink, second.ink)
+        merged.ink_drain = merged.ink / max(1.0, merged.lifetime)
+        merged.kind = IMP_KIND_MERGED
+        merged.glyph = IMP_KIND_MERGED
+        merged.merge_glow = 1.2
+        merged.trail_limit = 34
+        return merged
+
     def update(
         self,
         dt: float,
@@ -211,6 +318,7 @@ class InkImp:
         baits: Sequence["Bait"],
         erosions: Sequence["InkErosion"],
         bounds: pygame.Rect,
+        lure: Optional[Tuple[pygame.math.Vector2, float]] = None,
     ) -> None:
         """推进墨灵的感知、转向、进食与墨量衰减。
 
@@ -224,9 +332,16 @@ class InkImp:
         :type erosions: Sequence[InkErosion]
         :param bounds: 可活动区域
         :type bounds: pygame.Rect
+        :param lure: 纸面事件「落朱」的大朱砂 ``(位置, 吸引半径)``，没有则为 ``None``
+        :type lure: Optional[Tuple[pygame.math.Vector2, float]]
         """
         self.age += dt
         self.ate_this_frame = False
+        self.flare_this_frame = False
+        if self.resist_timer > 0.0:
+            self.resist_timer = max(0.0, self.resist_timer - dt)
+        if self.merge_glow > 0.0:
+            self.merge_glow = max(0.0, self.merge_glow - dt)
 
         # ---- 淡出阶段：不再进食、缓慢漂移 ----
         if self.fading is not None:
@@ -263,10 +378,17 @@ class InkImp:
             self.state = IMP_STATE_FLEE
             self.target = None
 
-        # ---- 进食：优先朱砂诱饵，其次光点 ----
+        # ---- 觅食：落朱 > 朱砂诱饵 > 光点 ----
         desired: Optional[pygame.math.Vector2] = None
         if flee_vec is not None:
             desired = flee_vec
+        elif lure is not None and self.pos.distance_to(lure[0]) < lure[1]:
+            # 纸面事件「落朱」：所有墨灵都被那大颗朱砂吸引
+            self.state = IMP_STATE_SEEK
+            self.target = None
+            to_lure = lure[0] - self.pos
+            if to_lure.length_squared() > 1e-6:
+                desired = to_lure.normalize()
         else:
             bait = self._nearest_bait(baits)
             if bait is not None:
@@ -276,7 +398,7 @@ class InkImp:
                 if to_target.length_squared() > 1e-6:
                     desired = to_target.normalize()
             else:
-                mote = self._nearest_mote(motes)
+                mote = self._nearest_mote(motes, skip_farthest=(self.kind == STROKE_LOOP))
                 if mote is not None:
                     self.state = IMP_STATE_SEEK
                     self.target = mote
@@ -286,21 +408,7 @@ class InkImp:
                     if to_target.length() < self.eat_radius + mote.radius:
                         self._eat(mote)
                 else:
-                    # 目标刚消失 → 短暂困惑
-                    if self.state == IMP_STATE_SEEK and self.state_timer <= 0.0:
-                        self.state = IMP_STATE_CONFUSED
-                        self.state_timer = 0.5
-                        self.target = None
-                    if self.state == IMP_STATE_CONFUSED:
-                        self.state_timer -= dt
-                        if self.state_timer <= 0.0:
-                            self.state = IMP_STATE_WANDER
-                        desired = pygame.math.Vector2(0.0, 0.0)
-                    else:
-                        self.state = IMP_STATE_WANDER
-                        self.wander_angle += self.rng.uniform(-2.2, 2.2) * dt
-                        desired = pygame.math.Vector2(math.cos(self.wander_angle),
-                                                      math.sin(self.wander_angle))
+                    desired = self._idle_behavior(dt)
 
         if self.exhausted and self.state != IMP_STATE_CONFUSED:
             self.state = IMP_STATE_EXHAUSTED
@@ -321,11 +429,26 @@ class InkImp:
             if desired.length_squared() > 1e-6:
                 desired = desired.normalize()
 
+            # 棘灵走走停停：画的是折线，动起来也一顿一顿的
+            if self.kind == STROKE_THORN and self.state != IMP_STATE_FLEE:
+                self.pause_phase += dt
+                if self.moving:
+                    if self.pause_phase >= IMP_THORN_PAUSE_INTERVAL:
+                        self.moving = False
+                        self.pause_phase = 0.0
+                elif self.pause_phase >= IMP_THORN_PAUSE_TIME:
+                    self.moving = True
+                    self.pause_phase = 0.0
+
             speed = self.speed
+            if not self.moving:
+                speed = 0.0
             if self.state == IMP_STATE_EXHAUSTED:
                 speed *= 0.55
             if self.state == IMP_STATE_CONFUSED:
                 speed *= 0.2
+            if self.state == IMP_STATE_PATROL:
+                speed *= IMP_PATROL_SPEED_FACTOR
             # 逃跑时用「收得紧」的姿态：稍微加速一点点
             if self.state == IMP_STATE_FLEE:
                 speed *= 1.12
@@ -358,26 +481,94 @@ class InkImp:
             self.pos.y = bounds.bottom - 10
             self.vel.y = -abs(self.vel.y) * 0.6
 
+        # ---- 贴边时把游荡/巡逻的方向拨回纸面内侧，别一直蹭着边角 ----
+        edge_margin = 56.0
+        inward = pygame.math.Vector2(0.0, 0.0)
+        if self.pos.x < bounds.left + edge_margin:
+            inward.x += 1.0
+        if self.pos.x > bounds.right - edge_margin:
+            inward.x -= 1.0
+        if self.pos.y < bounds.top + edge_margin:
+            inward.y += 1.0
+        if self.pos.y > bounds.bottom - edge_margin:
+            inward.y -= 1.0
+        if inward.length_squared() > 0.0:
+            inward = inward.normalize()
+            if self.state in (IMP_STATE_WANDER, IMP_STATE_CONFUSED):
+                self.wander_angle = math.atan2(inward.y, inward.x) + self.rng.uniform(-0.6, 0.6)
+            if self.kind == STROKE_LOOP:
+                self.patrol_center += inward * 60.0 * dt
+                self.patrol_center.x = clamp(self.patrol_center.x, bounds.left + 60.0, bounds.right - 60.0)
+                self.patrol_center.y = clamp(self.patrol_center.y, bounds.top + 60.0, bounds.bottom - 60.0)
+
         # ---- 轨迹 ----
         if not self.trail or math.hypot(self.pos.x - self.trail[-1][0],
                                         self.pos.y - self.trail[-1][1]) > 4.0:
             self.trail.append((self.pos.x, self.pos.y))
-            if len(self.trail) > 26:
+            if len(self.trail) > self.trail_limit:
                 self.trail.pop(0)
 
-    def _nearest_mote(self, motes: Sequence["LightMote"]) -> Optional["LightMote"]:
+    def _idle_behavior(self, dt: float) -> pygame.math.Vector2:
+        """没有目标时的行为：先困惑，再巡逻（环灵）或游荡。
+
+        :param dt: 帧间隔（秒）
+        :type dt: float
+        :return: 期望的移动方向（零向量表示原地不动）
+        :rtype: pygame.math.Vector2
+        """
+        # 目标刚刚消失 → 短暂困惑，顿一下再走
+        if self.state == IMP_STATE_SEEK and self.state_timer <= 0.0:
+            self.state = IMP_STATE_CONFUSED
+            self.state_timer = 0.5
+            self.target = None
+        if self.state == IMP_STATE_CONFUSED:
+            self.state_timer -= dt
+            if self.state_timer <= 0.0:
+                self.state = IMP_STATE_WANDER
+            return pygame.math.Vector2(0.0, 0.0)
+
+        # 环灵：绕着出生点慢慢巡逻，像守着自家一方砚台
+        if self.kind == STROKE_LOOP:
+            self.state = IMP_STATE_PATROL
+            self.patrol_angle += 0.85 * dt
+            around = self.patrol_center + pygame.math.Vector2(
+                math.cos(self.patrol_angle), math.sin(self.patrol_angle)
+            ) * self.patrol_radius
+            to_around = around - self.pos
+            if to_around.length_squared() > 1e-6:
+                return to_around.normalize()
+            return pygame.math.Vector2(0.0, 0.0)
+
+        # 其余墨灵无目标时就漫无目的地游荡
+        self.state = IMP_STATE_WANDER
+        self.wander_angle += self.rng.uniform(-2.2, 2.2) * dt
+        return pygame.math.Vector2(math.cos(self.wander_angle), math.sin(self.wander_angle))
+
+    def _nearest_mote(
+        self,
+        motes: Sequence["LightMote"],
+        skip_farthest: bool = False,
+    ) -> Optional["LightMote"]:
         """在感知范围内寻找最近的光点。
+
+        环灵「守点」的性格让它们不去抢最远的那一粒光点，
+        所以 ``skip_farthest=True`` 时会先排除感知范围内最远的光点。
 
         :param motes: 所有光点
         :type motes: Sequence[LightMote]
+        :param skip_farthest: 是否排除感知范围内最远的光点（环灵专用）
+        :type skip_farthest: bool
         :return: 最近的光点或 ``None``
         :rtype: Optional[LightMote]
         """
+        visible = [mote for mote in motes if mote.alive and
+                   self.pos.distance_to(mote.pos) < self.perception]
+        if skip_farthest and len(visible) > 1:
+            farthest = max(visible, key=lambda m: self.pos.distance_to(m.pos))
+            visible = [mote for mote in visible if mote is not farthest]
         best: Optional["LightMote"] = None
-        best_dist = self.perception
-        for mote in motes:
-            if not mote.alive:
-                continue
+        best_dist = math.inf
+        for mote in visible:
             dist = self.pos.distance_to(mote.pos)
             if dist < best_dist:
                 best_dist = dist
@@ -393,18 +584,21 @@ class InkImp:
         :rtype: Optional[Bait]
         """
         best: Optional["Bait"] = None
-        best_dist = BAIT_RADIUS
+        best_dist = math.inf
         for bait in baits:
             if not bait.alive:
                 continue
             dist = self.pos.distance_to(bait.pos)
-            if dist < best_dist:
+            if dist < bait.lure_radius and dist < best_dist:
                 best_dist = dist
                 best = bait
         return best
 
     def _eat(self, mote: "LightMote") -> None:
         """吃掉一个光点：补充墨量并标记事件。
+
+        露灵吃掉光点时会炸开一小片朱红（``flare_this_frame``），
+        由游戏层负责生成朱红粒子并临时吸引其他墨灵。
 
         :param mote: 被吃掉的光点
         :type mote: LightMote
@@ -414,6 +608,9 @@ class InkImp:
         self.ink = min(IMP_INK_MAX, self.ink + MOTE_IMP_INK)
         self.ate_this_frame = True
         self.state = IMP_STATE_SEEK
+        if self.kind == STROKE_DEW:
+            self.flare_this_frame = True
+            self.flare_pos = (mote.pos.x, mote.pos.y)
 
     # ------------------------------------------------------------------ #
     # 绘制
@@ -438,6 +635,23 @@ class InkImp:
         if self.eaten:
             art.draw_blob(surface, (self.pos.x, self.pos.y), self.radius * 1.75,
                           EROSION_COLOR, alpha=int(170 * fade), irregular=0.28)
+
+        # ---- 合灵：身上留着合墨时的一圈朱红光 ----
+        if self.merge_glow > 0.0 and not self.eaten:
+            glow = clamp(self.merge_glow / 1.2, 0.0, 1.0)
+            art.draw_blob(surface, (self.pos.x, self.pos.y), self.radius * 2.4,
+                          VERMILION, alpha=int(80 * glow), irregular=0.3)
+
+        # ---- 环灵：脚下一圈极淡的巡逻轨迹，暗示它在守点 ----
+        if self.kind == STROKE_LOOP and not self.eaten:
+            ring_color = blend(PAPER, INK, 0.10 * fade)
+            pygame.draw.circle(
+                surface,
+                ring_color,
+                (int(self.patrol_center.x), int(self.patrol_center.y)),
+                int(self.patrol_radius),
+                1,
+            )
 
         blob_color = EROSION_COLOR if self.eaten else INK
 
@@ -529,29 +743,83 @@ class InkErosion:
     :ivar alive: 是否仍然存在（胜利时会整体退潮）
     """
 
-    def __init__(self, pos: Tuple[float, float], radius: float, rng: random.Random) -> None:
+    def __init__(
+        self,
+        pos: Tuple[float, float],
+        radius: float,
+        rng: random.Random,
+        form: str = EROSION_FORM_SLOW,
+        bounds: Optional[pygame.Rect] = None,
+    ) -> None:
+        """创建一团墨蚀。
+
+        :param pos: 初始位置（滴蚀时表示落点）
+        :type pos: Tuple[float, float]
+        :param radius: 初始半径
+        :type radius: float
+        :param rng: 随机数发生器
+        :type rng: random.Random
+        :param form: 形态，``EROSION_FORM_SLOW``（漫蚀）或 ``EROSION_FORM_DRIP``（滴蚀）
+        :type form: str
+        :param bounds: 纸面区域，滴蚀需要从纸面上方落下
+        :type bounds: Optional[pygame.Rect]
+        """
         self.pos = pygame.math.Vector2(pos)
         self.radius = radius
         self.base_radius = radius
         self.rng = rng
+        self.form = form
         self.age = 0.0
         self.phase = rng.uniform(0.0, math.tau)
         self.spin = rng.uniform(-0.6, 0.6)
         self.alive = True
         self.retreating = False
         self.speed = rng.uniform(9.0, 24.0)
-        # 朝向纸面中心缓慢前进
+        #: 纸面事件（纸裂）用的基准速度；游戏层会临时改写 ``speed``
+        self.base_speed: float = self.speed
+        # 墨蚀没有目标时朝纸心慢慢漂
         center = pygame.math.Vector2(SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2)
         direction = center - self.pos
         self.heading = direction.normalize() if direction.length_squared() > 1e-6 else pygame.math.Vector2(1, 0)
+        #: 追得最近的光点或墨灵，每秒换一次目标
+        self.target: Optional[pygame.math.Vector2] = None
+        self.target_timer: float = 0.0
+        #: 滴蚀：从纸面上方落下，落地停留一会儿再扩散
+        self.landed: bool = form != EROSION_FORM_DRIP
+        self.land_y: float = float(self.pos.y)
+        self.land_timer: float = 0.0
+        self.ripple: float = 0.0
+        if form == EROSION_FORM_DRIP and bounds is not None:
+            self.pos.y = float(bounds.top) - 70.0
+            self.land_y = float(bounds.top) + rng.uniform(90.0, 240.0)
+            self.radius = 0.0
+            self.landed = False
 
-    def update(self, dt: float, bounds: pygame.Rect) -> None:
-        """推进墨蚀的漂移、脉动与退潮。
+    def grow(self, amount: float = EROSION_MOTE_GROW) -> None:
+        """吞掉光点后变大一圈。
+
+        :param amount: 基础半径的增量
+        :type amount: float
+        """
+        self.base_radius = min(76.0, self.base_radius + amount)
+
+    def update(
+        self,
+        dt: float,
+        bounds: pygame.Rect,
+        motes: Sequence["LightMote"] = (),
+        imps: Sequence["InkImp"] = (),
+    ) -> None:
+        """推进墨蚀的漂移、脉动、滴落与退潮。
 
         :param dt: 帧间隔（秒）
         :type dt: float
         :param bounds: 纸面区域
         :type bounds: pygame.Rect
+        :param motes: 光点，用于挑选吞噬目标
+        :type motes: Sequence[LightMote]
+        :param imps: 墨灵，用于挑选吞噬目标
+        :type imps: Sequence[InkImp]
         """
         self.age += dt
         if self.retreating:
@@ -562,27 +830,106 @@ class InkErosion:
                 self.alive = False
             return
 
-        # 缓慢地朝纸心漂，并左右摇摆
+        # ---- 滴蚀：先垂直落下，落地后还要安静地晕开一会儿 ----
+        if not self.landed:
+            self.pos.y += EROSION_DRIP_FALL_SPEED * dt
+            if self.pos.y >= self.land_y:
+                self.pos.y = self.land_y
+                self.landed = True
+                self.ripple = 1.0
+                self.radius = self.base_radius * 0.34
+            return
+        if self.form == EROSION_FORM_DRIP:
+            self.ripple = max(0.0, self.ripple - 2.2 * dt)
+            self.land_timer += dt
+            if self.land_timer < EROSION_DRIP_LAND_TIME:
+                self.radius = min(self.base_radius, self.radius + 10.0 * dt)
+                return
+
+        # ---- 漫蚀：追最近的光点或墨灵，没有目标就朝纸心飘 ----
         self.phase += self.spin * dt
-        sway = pygame.math.Vector2(-self.heading.y, self.heading.x) * math.sin(self.phase) * 0.5
-        drift = (self.heading + sway)
-        if drift.length_squared() > 1e-6:
-            drift = drift.normalize()
-        self.pos += drift * self.speed * dt
+        self.target_timer -= dt
+        if self.target is None or self.target_timer <= 0.0:
+            self.target = self._pick_target(motes, imps)
+            self.target_timer = 1.2
+        if self.target is not None:
+            desired = self.target - self.pos
+        else:
+            desired = pygame.math.Vector2(SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2) - self.pos
+        if desired.length_squared() > 1e-6:
+            want = desired.normalize() + pygame.math.Vector2(-self.heading.y, self.heading.x) * (
+                math.sin(self.phase) * 0.45
+            )
+            if want.length_squared() > 1e-6:
+                want = want.normalize()
+            self.heading += (want - self.heading) * clamp(dt * 0.9, 0.0, 1.0)
+            if self.heading.length_squared() > 1e-6:
+                self.heading = self.heading.normalize()
+        self.pos += self.heading * self.speed * dt
         # 脉动（让紫黑的边缘像在「呼吸」）
         self.radius = self.base_radius * (1.0 + 0.06 * math.sin(self.age * 2.2 + self.phase))
 
+    def _pick_target(
+        self,
+        motes: Sequence["LightMote"],
+        imps: Sequence["InkImp"],
+    ) -> Optional[pygame.math.Vector2]:
+        """挑一个附近的光点或墨灵作为吞噬目标。
+
+        墨蚀不会追得太远，离得最近的猎物才值得挪动。
+
+        :param motes: 光点
+        :type motes: Sequence[LightMote]
+        :param imps: 墨灵
+        :type imps: Sequence[InkImp]
+        :return: 目标位置或 ``None``
+        :rtype: Optional[pygame.math.Vector2]
+        """
+        best: Optional[pygame.math.Vector2] = None
+        best_dist = 560.0
+        for mote in motes:
+            if not mote.alive:
+                continue
+            dist = self.pos.distance_to(mote.pos)
+            if dist < best_dist:
+                best_dist = dist
+                best = mote.pos.copy()
+        for imp in imps:
+            if not imp.alive or imp.eaten:
+                continue
+            dist = self.pos.distance_to(imp.pos)
+            # 墨灵更「香」一点，优先级相当于拉近 80 像素
+            if dist - 80.0 < best_dist:
+                best_dist = dist - 80.0
+                best = imp.pos.copy()
+        return best
+
     def draw(self, surface: pygame.Surface, art: ArtFactory) -> None:
-        """画出一团紫黑墨蚀：多个叠加的柔边墨团 + 几条渗出的触须。
+        """画出一团紫黑墨蚀：滴蚀先画落下的墨滴，落地后再摊开。
 
         :param surface: 目标画布
         :type surface: pygame.Surface
         :param art: 美术资源工厂
         :type art: ArtFactory
         """
+        # ---- 还在下落的墨滴 ----
+        if not self.landed:
+            tail = (self.pos.x, self.pos.y - 34.0)
+            pygame.draw.line(surface, blend(PAPER, EROSION_COLOR, 0.5),
+                             (int(tail[0]), int(tail[1])),
+                             (int(self.pos.x), int(self.pos.y)), 5)
+            art.draw_blob(surface, (self.pos.x, self.pos.y), 8.0,
+                          EROSION_COLOR, alpha=200, irregular=0.12)
+            return
+
         if self.radius <= 1.0:
             return
         fade = clamp(self.radius / max(1.0, self.base_radius), 0.0, 1.0)
+        # ---- 落地涟漪 ----
+        if self.ripple > 0.0:
+            ring_radius = int(self.base_radius * (1.0 + 1.6 * (1.0 - self.ripple)))
+            pygame.draw.circle(surface, blend(PAPER, EROSION_COLOR, 0.4),
+                               (int(self.pos.x), int(self.pos.y)), ring_radius, 2)
         # 触须：朝外渗出的小细线
         for index in range(5):
             angle = self.spin * 2.0 + index * math.tau / 5.0 + self.age * 0.2
@@ -615,9 +962,19 @@ class Barrier:
     :ivar hp: 与 ``points`` 一一对应的耐久
     """
 
-    def __init__(self, points: Sequence[Sequence[float]]) -> None:
+    def __init__(self, points: Sequence[Sequence[float]], hp_bonus: float = 1.0) -> None:
+        """创建一道屏障。
+
+        :param points: 重采样后的节点坐标
+        :type points: Sequence[Sequence[float]]
+        :param hp_bonus: 节点耐久倍率；画在遗墨上时略高一些
+        :type hp_bonus: float
+        """
         self.points: List[Tuple[float, float]] = [(float(p[0]), float(p[1])) for p in points]
-        self.hp: List[float] = [BARRIER_NODE_HP for _ in self.points]
+        self.hp_bonus: float = max(1.0, float(hp_bonus))
+        # 每个节点的满耐久（draw / damage 都以它为基准换算比例）
+        self.node_hp: float = BARRIER_NODE_HP * self.hp_bonus
+        self.hp: List[float] = [self.node_hp for _ in self.points]
         self.age: float = 0.0
 
     @property
@@ -712,13 +1069,13 @@ class Barrier:
             hp_b = self.hp[index]
             if hp_a <= 0.0 and hp_b <= 0.0:
                 continue
-            ratio = min(hp_a, hp_b) / BARRIER_NODE_HP
+            ratio = min(hp_a, hp_b) / self.node_hp
             color = blend(PAPER, INK, clamp(ratio, 0.0, 1.0) ** 0.7)
             width = max(1, int(2.0 + 5.0 * ratio))
             pygame.draw.line(surface, color, self.points[index - 1], self.points[index], width)
         # 完好的节点上补一点浓墨，显得更像毛笔画出来的
         for index, point in enumerate(self.points):
-            ratio = self.hp[index] / BARRIER_NODE_HP
+            ratio = self.hp[index] / self.node_hp
             if ratio <= 0.0:
                 continue
             pygame.draw.circle(surface, blend(PAPER, INK, ratio), (int(point[0]), int(point[1])),
@@ -732,11 +1089,30 @@ class Bait:
     :ivar age: 已存在时间
     """
 
-    def __init__(self, pos: Tuple[float, float]) -> None:
+    def __init__(
+        self,
+        pos: Tuple[float, float],
+        big: bool = False,
+        life: Optional[float] = None,
+        lure_radius: Optional[float] = None,
+    ) -> None:
+        """创建一颗朱砂点。
+
+        :param pos: 位置
+        :type pos: Tuple[float, float]
+        :param big: 是否为一颗「大朱砂」（纸面事件「落朱」）
+        :type big: bool
+        :param life: 存在时间；``None`` 表示使用默认值
+        :type life: Optional[float]
+        :param lure_radius: 吸引半径；``None`` 表示使用默认值
+        :type lure_radius: Optional[float]
+        """
         self.pos = pygame.math.Vector2(pos)
         self.age = 0.0
-        self.life = BAIT_LIFETIME
-        self.radius = 3.6
+        self.life = BAIT_LIFETIME if life is None else life
+        self.big = big
+        self.radius = 7.0 if big else 3.6
+        self.lure_radius = BAIT_RADIUS if lure_radius is None else lure_radius
         self.alive = True
 
     def update(self, dt: float) -> None:
@@ -756,9 +1132,14 @@ class Bait:
         :type surface: pygame.Surface
         """
         fade = clamp((self.life - self.age) / 1.5, 0.0, 1.0)
+        if self.big:
+            # 大朱砂：一圈更明显的朱红细线，粒子层面由游戏层补上光晕
+            ring_color = blend(PAPER, VERMILION, 0.34 * fade)
+            pygame.draw.circle(surface, ring_color, (int(self.pos.x), int(self.pos.y)),
+                               int(self.lure_radius * 0.5), 1)
         ring_color = blend(PAPER, VERMILION, 0.20 * fade)
         pygame.draw.circle(surface, ring_color, (int(self.pos.x), int(self.pos.y)),
-                           int(BAIT_RADIUS), 1)
+                           int(self.lure_radius), 1)
         # 方形小点（旋转 45° 的菱形），与圆形的光点区分开
         size = self.radius + 1.2
         points = [
@@ -768,6 +1149,76 @@ class Bait:
             (self.pos.x - size, self.pos.y),
         ]
         pygame.draw.polygon(surface, blend(PAPER, VERMILION, fade), points)
+
+
+class Residue:
+    """遗墨：墨灵消散或被捕食后留在纸上的痕迹。
+
+    自然消散留下的是淡墨，2 秒后化开；被墨蚀吞掉则留下一片紫黑污渍，
+    5 秒才散尽。画在遗墨上的屏障会结实一点（耐久加成）。
+
+    :ivar pos: 位置
+    :ivar radius: 半径
+    :ivar kind: ``"ink"``（淡墨）或 ``"stain"``（紫黑污渍）
+    :ivar alive: 是否还没散尽
+    """
+
+    def __init__(
+        self,
+        pos: Tuple[float, float],
+        radius: float,
+        kind: str = "ink",
+        life: Optional[float] = None,
+    ) -> None:
+        """创建一处遗墨。
+
+        :param pos: 位置
+        :type pos: Tuple[float, float]
+        :param radius: 半径
+        :type radius: float
+        :param kind: ``"ink"`` 或 ``"stain"``
+        :type kind: str
+        :param life: 停留时间；``None`` 表示按类型取默认值
+        :type life: Optional[float]
+        """
+        self.pos = pygame.math.Vector2(pos)
+        self.radius = radius
+        self.kind = kind
+        if life is None:
+            life = RESIDUE_STAIN_LIFE if kind == "stain" else RESIDUE_INK_LIFE
+        self.life = life
+        self.age = 0.0
+        self.alive = True
+
+    def update(self, dt: float) -> None:
+        """推进遗墨的消散。
+
+        :param dt: 帧间隔（秒）
+        :type dt: float
+        """
+        self.age += dt
+        if self.age >= self.life:
+            self.alive = False
+
+    def draw(self, surface: pygame.Surface, art: ArtFactory) -> None:
+        """画出遗墨：淡墨慢慢化开，紫黑污渍更浓一些。
+
+        :param surface: 目标画布
+        :type surface: pygame.Surface
+        :param art: 美术资源工厂
+        :type art: ArtFactory
+        """
+        fade = clamp(1.0 - self.age / max(1e-3, self.life), 0.0, 1.0)
+        if self.kind == "stain":
+            color = EROSION_COLOR
+            alpha = int(120 * fade)
+            spread = 1.0 + 0.35 * (1.0 - fade)
+        else:
+            color = INK
+            alpha = int(64 * fade)
+            spread = 1.0 + 0.55 * (1.0 - fade)
+        art.draw_blob(surface, (self.pos.x, self.pos.y), self.radius * spread,
+                      color, alpha=alpha, irregular=0.35)
 
 
 class Particle:
@@ -859,11 +1310,29 @@ class FloatingGlyph:
 class Hint:
     """一句浮在纸面上的新手提示，10 秒后自动淡出。"""
 
-    def __init__(self, text: str, fonts: FontBook, life: float = HINT_LIFETIME) -> None:
+    def __init__(
+        self,
+        text: str,
+        fonts: FontBook,
+        life: float = HINT_LIFETIME,
+        alpha_scale: float = 1.0,
+    ) -> None:
+        """创建一句提示。
+
+        :param text: 提示文字
+        :type text: str
+        :param fonts: 字体管理器
+        :type fonts: FontBook
+        :param life: 显示时长（秒）
+        :type life: float
+        :param alpha_scale: 整体不透明度倍率（纸面事件的预兆用更淡的提示）
+        :type alpha_scale: float
+        """
         self.text = text
         self.fonts = fonts
         self.age = 0.0
         self.life = life
+        self.alpha_scale = clamp(alpha_scale, 0.0, 1.0)
 
     @property
     def alive(self) -> bool:
@@ -886,7 +1355,7 @@ class Hint:
         """
         fade_in = smoothstep(0.0, 0.6, self.age)
         fade_out = 1.0 - smoothstep(self.life - 1.4, self.life, self.age)
-        return int(225 * fade_in * fade_out)
+        return int(225 * fade_in * fade_out * self.alpha_scale)
 
     def draw(self, surface: pygame.Surface) -> None:
         """画在纸面上方居中位置。

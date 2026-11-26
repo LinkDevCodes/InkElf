@@ -16,7 +16,7 @@ SCREEN_WIDTH: int = 1280
 SCREEN_HEIGHT: int = 720
 FPS: int = 60
 CAPTION: str = "InkElf · 墨生"
-VERSION: str = "0.1.0"
+VERSION: str = "0.2.0"
 
 # ---- 色板（严格限制为四种主色，见 proposal.md「视觉方针」） ----
 PAPER: Tuple[int, int, int] = (243, 237, 226)        # 纸白 #F3EDE2
@@ -78,6 +78,83 @@ BARRIER_HP_DPS: float = 20.0       # 被墨蚀接触时每秒掉血
 # ---- 诱饵 ----
 BAIT_LIFETIME: float = 12.0        # 朱砂诱饵存在时间
 BAIT_RADIUS: float = 220.0         # 吸引半径
+
+# ---- 四笔势（MVP 0.2：只用生灵笔，笔迹形状决定墨灵个性） ----
+STROKE_WANDER: str = "游"          # 普通长线 / 弧线：均值型
+STROKE_LOOP: str = "环"            # 近似闭合的圈：巡逻守点
+STROKE_DEW: str = "露"             # 极短的一点：短命，吃光时炸开朱红
+STROKE_THORN: str = "棘"           # 明显折线 / 锯齿：慢、会停顿、能抵抗墨蚀
+STROKE_KINDS: Tuple[str, ...] = (STROKE_WANDER, STROKE_LOOP, STROKE_DEW, STROKE_THORN)
+
+# 笔势判定阈值（宁可判成「游」，也不让玩家觉得识别很玄）
+STROKE_DEW_LEN: float = 58.0       # 短于此长度 → 露
+STROKE_LOOP_MIN_LEN: float = 110.0  # 画环至少要这么长
+STROKE_LOOP_GAP_RATIO: float = 0.22  # 首尾距离 ≤ 总长的这个比例，才像闭合
+STROKE_LOOP_GAP_MAX: float = 34.0  # 首尾距离的绝对上限（像素）
+STROKE_THORN_TURNS: int = 4        # 明显折点（|转角| > 0.6 rad）达到这个数 → 棘
+
+# 环灵：巡逻守点，感知略大，不追最远的光点
+IMP_LOOP_SPEED_FACTOR: float = 0.86
+IMP_LOOP_PERCEPTION_FACTOR: float = 1.12
+IMP_LOOP_PATROL_RADIUS: Tuple[float, float] = (48.0, 98.0)
+IMP_PATROL_SPEED_FACTOR: float = 0.55
+# 露灵：体型小、速度快、寿命短，吃光时炸开一小片朱红
+IMP_DEW_RADIUS_FACTOR: float = 0.86
+IMP_DEW_SPEED_FACTOR: float = 1.22
+IMP_DEW_LIFETIME_FACTOR: float = 0.45
+IMP_DEW_FLARE_RADIUS: float = 104.0
+IMP_DEW_FLARE_TIME: float = 2.2
+# 棘灵：慢、会停顿，被墨蚀碰到能抵抗 1 秒
+IMP_THORN_SPEED_FACTOR: float = 0.72
+IMP_THORN_PAUSE_INTERVAL: float = 1.5
+IMP_THORN_PAUSE_TIME: float = 0.42
+IMP_THORN_RESIST_TIME: float = 1.0
+
+# ---- 墨灵之间的互动 ----
+IMP_SEPARATION_DIST: float = 30.0     # 小于这个距离就互相侧身避让
+IMP_SWIM_RADIUS: float = 96.0         # 并游的判定半径
+IMP_SWIM_TIME: float = 2.4            # 并游持续多久
+IMP_SWIM_STEER: float = 0.35          # 并游时速度互相靠拢的强度
+IMP_CONTEST_PAUSE: float = 0.38       # 争食失败者短暂停顿
+MERGE_INK_THRESHOLD: float = 70.0     # 合墨要求两只墨灵的墨量都高于此
+MERGE_MOTE_RADIUS: float = 260.0      # 合墨发生在光点附近的距离
+MERGE_CHANCE_PER_SEC: float = 0.10    # 每秒触发概率（每局最多一次）
+
+# ---- 遗墨 ----
+RESIDUE_INK_LIFE: float = 2.0         # 自然消散留下的淡墨停留时间
+RESIDUE_STAIN_LIFE: float = 5.0       # 被吞后留下的紫黑污渍停留时间
+RESIDUE_BARRIER_BONUS: float = 1.35   # 屏障画在遗墨上，节点耐久加成
+RESIDUE_BONUS_RADIUS: float = 28.0    # 遗墨影响屏障节点的半径
+
+# ---- 墨蚀的两种形态 ----
+EROSION_FORM_SLOW: str = "slow"       # 漫蚀：从边缘慢慢漂向光点或墨灵
+EROSION_FORM_DRIP: str = "drip"       # 滴蚀：从纸面上方滴落，停留后扩散
+EROSION_DRIP_START_TIME: float = 80.0  # 这个时间后开始出现滴蚀
+EROSION_DRIP_CHANCE: float = 0.34     # 后期新增墨蚀里滴蚀的比例
+EROSION_DRIP_LAND_TIME: float = 5.0   # 滴蚀落地后停留多久再扩散
+EROSION_DRIP_FALL_SPEED: float = 320.0  # 滴落速度（像素/秒）
+EROSION_MOTE_GROW: float = 5.0        # 吞掉一个光点后半径的增量
+EROSION_SPAWN_MIN_DIST: float = 190.0  # 生成时离最近墨灵的最小距离（公平性）
+
+# ---- 纸面事件 ----
+EVENT_NONE: str = ""
+EVENT_LURE: str = "lure"              # 落朱：大朱砂吸引所有墨灵与墨蚀
+EVENT_CRACK: str = "crack"            # 纸裂：折痕从纸边裂开
+EVENT_TIME_MIN: float = 45.0          # 事件触发时间下限（秒）
+EVENT_TIME_MAX: float = 60.0          # 事件触发时间上限（秒）
+EVENT_DURATION_MIN: float = 10.0      # 事件持续时间下限
+EVENT_DURATION_MAX: float = 15.0      # 事件持续时间上限
+EVENT_WARN_TIME: float = 3.0          # 事件发生前的预兆时间
+EVENT_LURE_RADIUS: float = 380.0      # 落朱的吸引半径
+EVENT_LURE_IMPULSE: float = 0.0       # 预留：落朱瞬间的推进力（暂未使用）
+EVENT_CRACK_SLOW: float = 0.62        # 墨灵穿过折痕的速度倍率
+EVENT_CRACK_FAST: float = 1.35        # 墨蚀沿折痕的速度倍率
+EVENT_CRACK_WIDTH: float = 5.0        # 折痕的可见宽度
+EVENT_CRACK_AFFECT_RADIUS: float = 18.0  # 折痕影响范围
+
+# ---- 低生态 / 低墨的反馈阈值 ----
+ECO_CRITICAL: float = 30.0            # 生态低于此值：生态条变朱红、心跳、纸边渗墨
+INK_DRY: float = 20.0                 # 墨池低于此值：笔尖变干、音效变哑
 
 # ---- 提示 ----
 HINT_LIFETIME: float = 10.0        # 每条提示的停留时间

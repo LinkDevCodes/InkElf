@@ -18,7 +18,7 @@
 
 运行方式（在项目根目录 InkElf/ 下）::
 
-    python src/main.py                 # 正常开始游戏
+    python src/main.py                 # 正常开始游戏（窗口可自由拖动大小）
     python src/main.py --mute          # 静音运行
     python src/main.py --seed 42       # 固定随机种子，便于复现
     python src/main.py --dump-assets   # 把程序化资源导出到 assets/ 后退出
@@ -71,11 +71,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="把程序化生成的贴图与音效导出到 assets/ 后退出")
     args = parser.parse_args(argv)
 
+    # 在 pygame.init() 之前把混音参数定好：单声道 44.1kHz、2048 样本缓冲
+    # （约 46 ms），比一帧 16.7 ms 宽裕，能显著减少低缓冲导致的爆音与卡顿。
+    pygame.mixer.pre_init(44100, -16, 1, 2048)
     pygame.init()
     try:
-        pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
-        pygame.display.set_caption(CAPTION)
         if args.dump_assets:
+            pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+            pygame.display.set_caption(CAPTION)
             fonts = FontBook()
             seed = args.seed if args.seed is not None else 20240101
             art = ArtFactory(random.Random(seed), fonts)
@@ -87,6 +90,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"[InkElf] 已导出音效 {len(audio_files)} 项到 {AUDIO_DIR}：{', '.join(audio_files)}")
             return 0
 
+        # 窗口的创建、缩放呈现与窗口大小自适应都交给 Game 处理
         game = Game(seed=args.seed, mute=args.mute)
         game.run()
         return 0

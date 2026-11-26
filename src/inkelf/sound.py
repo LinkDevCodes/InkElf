@@ -1,20 +1,30 @@
-"""纯 Python 音效合成。
+"""纯 Python 音效合成与播放调度。
 
-用正弦波、噪声与包络拼出笔触、墨灵诞生、吃光、屏障开裂、墨蚀、诱饵、
-胜负等音效；不需要 numpy，也不需要外部音频文件。``dump`` 可以把它们
-写成 wav，方便试听。"""
+用正弦波与噪声在内存里「算」出全部音效，不需要 numpy，也不需要外部音频
+文件。相比 0.1 的单条采样，这里针对「卡顿、重复」做了几件事：
+
+* **更大的混音缓冲**：``buffer=2048``（约 46 ms），足以覆盖一帧的抖动，
+  避免 512 样本缓冲在 60 FPS 下频繁 underrun；
+* **更多通道 + 专用通道**：一次开 24 个通道，其中两个留给循环音（笔触、
+  心跳），一次性音效用 ``find_channel`` 抢占，不再出现「通道满了就静音」；
+* **同一种音效的多个变体**：吃光有 6 档递升音高，诞生/开裂/墨蚀/点击各有
+  2 个变体，连续触发时不会机械重复；
+* **淡入淡出**：笔触循环用 ``fade_ms`` 起停，循环音不再「咔哒」一声切断。
+
+``dump`` 可以把生成的每个变体写成 wav，方便试听。"""
 
 from __future__ import annotations
 
 import math
 import random
-from pathlib import Path
 from array import array
+from pathlib import Path
 from typing import (
     Callable,
     Dict,
     List,
     Optional,
+    Tuple,
 )
 
 import pygame
@@ -23,8 +33,26 @@ from .utils import (
     clamp,
 )
 
+# --------------------------------------------------------------------------- #
+# 波形表：先算好一个周期的正弦，合成时只做整数查表，比逐样本 math.sin 快得多
+# --------------------------------------------------------------------------- #
+_TABLE_BITS: int = 13
+_TABLE_SIZE: int = 1 << _TABLE_BITS
+_TABLE_MASK: int = _TABLE_SIZE - 1
+_SINE_TABLE: Tuple[float, ...] = tuple(
+    math.sin(math.tau * index / _TABLE_SIZE) for index in range(_TABLE_SIZE)
+)
+
+#: 混音缓冲样本数。2048 @ 44.1kHz ≈ 46 ms，比一帧（16.7 ms）宽裕得多。
+_MIXER_BUFFER: int = 2048
+#: 通道总数；0 号留给笔触，1 号留给心跳，其余给一次性音效
+_CHANNEL_TOTAL: int = 24
+_SWISH_CHANNEL: int = 0
+_HEART_CHANNEL: int = 1
+
+
 class SoundBank:
-    """纯 Python 合成的音效库。
+    """纯 Python 合成的音效库与播放调度器。
 
     所有声音都由正弦波与噪声在内存里「算」出来，再塞给
     ``pygame.mixer.Sound``，因此仓库里不需要任何 wav/ogg 文件。
@@ -38,19 +66,41 @@ class SoundBank:
     def __init__(self, enabled: bool = True) -> None:
         #: 音频是否可用
         self.available: bool = False
-        #: 音效名 → Sound 对象
+        #: 音效键 → Sound 对象（含变体键，如 ``eat_2``）
         self.sounds: Dict[str, pygame.mixer.Sound] = {}
-        #: 音效名 → 原始 PCM 数据（供 --dump-assets 导出 wav）
+        #: 音效键 → 原始 PCM 数据（供 --dump-assets 导出 wav）
         self.raw: Dict[str, bytes] = {}
-        self._swish_sound: Optional[pygame.mixer.Sound] = None
+        #: 基础音效名 → 变体列表，播放时随机/递升挑选
+        self.pools: Dict[str, List[pygame.mixer.Sound]] = {}
+
         self._swish_channel: Optional[pygame.mixer.Channel] = None
+        self._heart_channel: Optional[pygame.mixer.Channel] = None
+        self._swish_level: float = 0.0
+        self._rng = random.Random(20240101)
+
+        #: 连续吃光计数（用于音高递升），超过 2.2 秒没有吃光就重置
+        self._eat_combo: int = 0
+        self._last_eat_ms: int = -10000
+        #: 心跳当前是否在播
+        self._heart_active: bool = False
+
         if not enabled:
             return
         try:
-            # 强制单声道，这样 Sound(buffer=...) 与合成数据严格对应
-            if pygame.mixer.get_init() is not None:
+            init = pygame.mixer.get_init()
+            if init is None:
+                pygame.mixer.init(frequency=self.RATE, size=-16, channels=1,
+                                  buffer=_MIXER_BUFFER)
+            elif init != (self.RATE, -16, 1):
+                # 被 pygame.init() 用默认参数初始化过：换成单声道 + 大缓冲
                 pygame.mixer.quit()
-            pygame.mixer.init(frequency=self.RATE, size=-16, channels=1, buffer=512)
+                pygame.mixer.init(frequency=self.RATE, size=-16, channels=1,
+                                  buffer=_MIXER_BUFFER)
+            pygame.mixer.set_num_channels(_CHANNEL_TOTAL)
+            # 前两个通道保留给 Channel 对象，Sound.play() 不会再占用它们
+            pygame.mixer.set_reserved(2)
+            self._swish_channel = pygame.mixer.Channel(_SWISH_CHANNEL)
+            self._heart_channel = pygame.mixer.Channel(_HEART_CHANNEL)
             self.available = True
         except pygame.error:  # pragma: no cover - 无声卡环境
             self.available = False
@@ -70,11 +120,11 @@ class SoundBank:
         start: float,
         duration: float,
         volume: float,
-        wave: str = "sine",
-        attack: float = 0.008,
-        decay: float = 3.2,
+        attack: float = 0.006,
+        decay: float = 4.0,
+        harmonic: float = 0.0,
     ) -> None:
-        """往音轨里叠加一个带包络的音符。
+        """往音轨里叠加一个带包络的正弦音。
 
         :param track: 浮点音轨（长度即采样数）
         :type track: List[float]
@@ -86,31 +136,105 @@ class SoundBank:
         :type duration: float
         :param volume: 音量 0..1
         :type volume: float
-        :param wave: 波形（sine / tri）
-        :type wave: str
+        :param attack: 起音时间（秒）
+        :type attack: float
+        :param decay: 衰减指数（越大衰减越快）
+        :type decay: float
+        :param harmonic: 二次谐波比例，给声音加一点「木质」的暖度
+        :type harmonic: float
+        """
+        rate = self.RATE
+        offset = int(start * rate)
+        count = int(duration * rate)
+        limit = min(count, len(track) - offset)
+        if limit <= 0:
+            return
+        step = freq / rate
+        phase = 0.0
+        attack_n = max(1, int(attack * rate))
+        attack_n = min(attack_n, limit)
+        decay_mul = math.exp(-decay / max(1e-3, duration) / rate)
+        table = _SINE_TABLE
+        size = _TABLE_SIZE
+
+        index = offset
+        env = 0.0
+        inv_attack = 1.0 / attack_n
+        for i in range(attack_n):
+            env += inv_attack
+            sample = table[int(phase * size) & _TABLE_MASK]
+            if harmonic:
+                sample += harmonic * table[int(phase * 2.0 * size) & _TABLE_MASK]
+            track[index] += sample * volume * env
+            phase += step
+            index += 1
+        env = 1.0
+        for i in range(attack_n, limit):
+            env *= decay_mul
+            sample = table[int(phase * size) & _TABLE_MASK]
+            if harmonic:
+                sample += harmonic * table[int(phase * 2.0 * size) & _TABLE_MASK]
+            track[index] += sample * volume * env
+            phase += step
+            index += 1
+
+    def _add_glide(
+        self,
+        track: List[float],
+        freq_from: float,
+        freq_to: float,
+        start: float,
+        duration: float,
+        volume: float,
+        attack: float = 0.01,
+        decay: float = 3.0,
+    ) -> None:
+        """往音轨里叠加一个频率滑动的音（用于墨灵被吞的低频下坠）。
+
+        :param track: 浮点音轨
+        :type track: List[float]
+        :param freq_from: 起始频率（Hz）
+        :type freq_from: float
+        :param freq_to: 结束频率（Hz）
+        :type freq_to: float
+        :param start: 起始时间（秒）
+        :type start: float
+        :param duration: 持续时长（秒）
+        :type duration: float
+        :param volume: 音量
+        :type volume: float
         :param attack: 起音时间（秒）
         :type attack: float
         :param decay: 衰减指数
         :type decay: float
         """
-        total = len(track)
-        offset = int(start * self.RATE)
-        samples = int(duration * self.RATE)
-        for i in range(samples):
-            index = offset + i
-            if index < 0:
-                continue
-            if index >= total:
-                break
-            t = i / self.RATE
-            env = min(1.0, t / attack) if attack > 0.0 else 1.0
-            env *= math.exp(-decay * t / max(1e-3, duration))
-            phase = math.tau * freq * t
-            if wave == "tri":
-                sample = 2.0 / math.pi * math.asin(math.sin(phase))
-            else:
-                sample = math.sin(phase) + 0.25 * math.sin(phase * 2.0)
-            track[index] += sample * volume * env
+        rate = self.RATE
+        offset = int(start * rate)
+        count = int(duration * rate)
+        limit = min(count, len(track) - offset)
+        if limit <= 0:
+            return
+        attack_n = max(1, int(attack * rate))
+        attack_n = min(attack_n, limit)
+        decay_mul = math.exp(-decay / max(1e-3, duration) / rate)
+        phase = 0.0
+        index = offset
+        env = 0.0
+        for i in range(attack_n):
+            env += 1.0 / attack_n
+            ratio = i / max(1, limit - 1)
+            freq = freq_from + (freq_to - freq_from) * ratio
+            track[index] += _SINE_TABLE[int(phase * _TABLE_SIZE) & _TABLE_MASK] * volume * env
+            phase += freq / rate
+            index += 1
+        env = 1.0
+        for i in range(attack_n, limit):
+            env *= decay_mul
+            ratio = i / max(1, limit - 1)
+            freq = freq_from + (freq_to - freq_from) * ratio
+            track[index] += _SINE_TABLE[int(phase * _TABLE_SIZE) & _TABLE_MASK] * volume * env
+            phase += freq / rate
+            index += 1
 
     def _add_noise(
         self,
@@ -120,9 +244,10 @@ class SoundBank:
         volume: float,
         rng: random.Random,
         decay: float = 5.0,
-        smooth: float = 0.0,
+        smooth: float = 0.35,
+        attack: float = 0.004,
     ) -> None:
-        """往音轨里叠加一段带包络的噪声（用于笔触、撕裂等质感）。
+        """往音轨里叠加一段带包络的低通噪声（笔触、撕裂、地鸣）。
 
         :param track: 浮点音轨
         :type track: List[float]
@@ -136,24 +261,35 @@ class SoundBank:
         :type rng: random.Random
         :param decay: 衰减指数
         :type decay: float
-        :param smooth: 低通平滑系数（0..1，越大越闷）
+        :param smooth: 低通系数（0..1，越大越闷）
         :type smooth: float
+        :param attack: 起音时间（秒）
+        :type attack: float
         """
-        total = len(track)
-        offset = int(start * self.RATE)
-        samples = int(duration * self.RATE)
-        previous = 0.0
-        for i in range(samples):
-            index = offset + i
-            if index >= total:
-                break
-            t = i / self.RATE
-            env = math.exp(-decay * t / max(1e-3, duration))
-            value = rng.uniform(-1.0, 1.0)
-            if smooth > 0.0:
-                value = value * (1.0 - smooth) + previous * smooth
-            previous = value
+        rate = self.RATE
+        offset = int(start * rate)
+        count = int(duration * rate)
+        limit = min(count, len(track) - offset)
+        if limit <= 0:
+            return
+        attack_n = max(1, int(attack * rate))
+        attack_n = min(attack_n, limit)
+        decay_mul = math.exp(-decay / max(1e-3, duration) / rate)
+        value = 0.0
+        index = offset
+        env = 0.0
+        uniform = rng.uniform
+        for i in range(attack_n):
+            env += 1.0 / attack_n
+            value += smooth * (uniform(-1.0, 1.0) - value)
             track[index] += value * volume * env
+            index += 1
+        env = 1.0
+        for i in range(attack_n, limit):
+            env *= decay_mul
+            value += smooth * (uniform(-1.0, 1.0) - value)
+            track[index] += value * volume * env
+            index += 1
 
     def _pack(self, track: List[float]) -> bytes:
         """把浮点音轨转成 16 bit 单声道 PCM。
@@ -164,126 +300,313 @@ class SoundBank:
         :rtype: bytes
         """
         pcm = array("h")
+        append = pcm.append
         for value in track:
-            pcm.append(int(clamp(value, -1.0, 1.0) * 32767.0))
+            append(int(clamp(value, -1.0, 1.0) * 32767.0))
         return pcm.tobytes()
 
-    def _register(self, name: str, duration: float, builder: Callable[[List[float]], None]) -> None:
-        """生成一条音效并注册。
+    def _register_variant(
+        self,
+        base: str,
+        index: int,
+        duration: float,
+        builder: Callable[[List[float]], None],
+    ) -> pygame.mixer.Sound:
+        """生成一条音效变体并注册。
 
-        :param name: 音效名
-        :type name: str
+        :param base: 基础音效名
+        :type base: str
+        :param index: 变体序号
+        :type index: int
         :param duration: 时长（秒）
         :type duration: float
         :param builder: 负责往音轨里写波形的回调
         :type builder: Callable[[List[float]], None]
+        :return: 生成的 Sound 对象
+        :rtype: pygame.mixer.Sound
         """
         track = [0.0] * int(duration * self.RATE)
         builder(track)
         data = self._pack(track)
-        self.raw[name] = data
-        self.sounds[name] = pygame.mixer.Sound(buffer=data)
+        key = base if index == 0 else f"{base}_{index + 1}"
+        self.raw[key] = data
+        sound = pygame.mixer.Sound(buffer=data)
+        self.sounds[key] = sound
+        self.pools.setdefault(base, []).append(sound)
+        return sound
 
     # ------------------------------------------------------------------ #
     # 具体音色
     # ------------------------------------------------------------------ #
     def _build(self) -> None:
-        """构建全部音效。"""
-        rng = random.Random(20240101)
+        """构建全部音效（含变体）。"""
+        self._build_swish()
+        self._build_born()
+        self._build_eat()
+        self._build_crack()
+        self._build_erosion()
+        self._build_bait()
+        self._build_click()
+        self._build_impacts()
+        self._build_music()
 
-        def build_swish(track: List[float]) -> None:
-            # 笔尖划过纸面：闷闷的沙沙声
-            self._add_noise(track, 0.0, 0.55, 0.22, rng, decay=3.0, smooth=0.86)
+    def _build_swish(self) -> None:
+        """笔尖划过纸面的沙沙声：两条循环噪声，湿/干两种质感。"""
 
-        def build_born(track: List[float]) -> None:
-            # 墨灵诞生：三个上行音，像一滴墨落进水里
-            self._add_note(track, 392.0, 0.00, 0.55, 0.16, decay=4.0)
-            self._add_note(track, 523.25, 0.09, 0.60, 0.14, decay=4.0)
-            self._add_note(track, 659.25, 0.19, 0.70, 0.12, decay=3.4)
+        def wet(track: List[float]) -> None:
+            rng = random.Random(41)
+            rate = self.RATE
+            value = 0.0
+            for i, _ in enumerate(track):
+                t = i / rate
+                value += 0.35 * (rng.uniform(-1.0, 1.0) - value)
+                # 两个慢速 LFO，避免 1.7 秒循环听起来像节拍器
+                mod = 0.58 + 0.24 * math.sin(math.tau * 0.7 * t) + 0.18 * math.sin(math.tau * 1.9 * t + 1.1)
+                track[i] = value * 0.62 * mod
 
-        def build_eat(track: List[float]) -> None:
-            # 吃到光点：清脆的小铃
-            self._add_note(track, 1046.5, 0.00, 0.45, 0.16, decay=7.0)
-            self._add_note(track, 1568.0, 0.03, 0.30, 0.07, decay=9.0)
+        def dry(track: List[float]) -> None:
+            rng = random.Random(43)
+            value = 0.0
+            for i, _ in enumerate(track):
+                value += 0.12 * (rng.uniform(-1.0, 1.0) - value)
+                track[i] = value * 0.55
 
-        def build_crack(track: List[float]) -> None:
-            # 屏障被磨断：一声干裂
-            self._add_noise(track, 0.0, 0.22, 0.30, rng, decay=9.0, smooth=0.15)
-            self._add_note(track, 160.0, 0.0, 0.18, 0.12, decay=10.0)
+        self._register_variant("swish", 0, 1.7, wet)
+        self._register_variant("swish_dry", 0, 1.4, dry)
 
-        def build_erosion(track: List[float]) -> None:
-            # 墨蚀出现/侵蚀：很低的地鸣
-            self._add_note(track, 55.0, 0.0, 1.30, 0.20, decay=2.2)
-            self._add_noise(track, 0.0, 1.20, 0.10, rng, decay=2.6, smooth=0.94)
+    def _build_born(self) -> None:
+        """墨灵诞生：三个上行音，像一滴墨落进水里。"""
+        chords = (
+            (392.0, 523.25, 659.25),
+            (349.23, 440.0, 587.33),
+        )
+        for index, (first, second, third) in enumerate(chords):
+            def builder(track: List[float], first=first, second=second, third=third) -> None:
+                self._add_note(track, first, 0.00, 0.50, 0.16, decay=4.0, harmonic=0.2)
+                self._add_note(track, second, 0.09, 0.55, 0.14, decay=4.0, harmonic=0.2)
+                self._add_note(track, third, 0.19, 0.65, 0.12, decay=3.4, harmonic=0.2)
+            self._register_variant("born", index, 0.95, builder)
 
-        def build_bait(track: List[float]) -> None:
-            # 朱砂落下：短促的「嗒」
-            self._add_note(track, 320.0, 0.0, 0.30, 0.16, decay=9.0)
-            self._add_noise(track, 0.0, 0.10, 0.12, rng, decay=14.0, smooth=0.4)
+    def _build_eat(self) -> None:
+        """吃到光点：6 档递升的小铃，连续收集时音高逐级升高。"""
+        steps = (0, 2, 4, 5, 7, 9)
+        for index, semitone in enumerate(steps):
+            ratio = 2.0 ** (semitone / 12.0)
 
-        def build_win(track: List[float]) -> None:
-            # 胜利：上行四音
+            def builder(track: List[float], ratio=ratio) -> None:
+                self._add_note(track, 1046.5 * ratio, 0.00, 0.40, 0.15, decay=7.0, harmonic=0.25)
+                self._add_note(track, 1568.0 * ratio, 0.03, 0.28, 0.06, decay=9.0)
+            self._register_variant("eat", index, 0.45, builder)
+
+    def _build_crack(self) -> None:
+        """屏障被磨断：一声干裂。"""
+        variants = (160.0, 128.0)
+        for index, freq in enumerate(variants):
+            def builder(track: List[float], freq=freq) -> None:
+                rng = random.Random(180 + int(freq))
+                self._add_noise(track, 0.0, 0.20, 0.24, rng, decay=10.0, smooth=0.55)
+                self._add_note(track, freq, 0.0, 0.16, 0.10, decay=11.0)
+            self._register_variant("crack", index, 0.3, builder)
+
+    def _build_erosion(self) -> None:
+        """墨蚀出现/侵蚀：很低的地鸣，两个变体。"""
+        for index, freq in enumerate((55.0, 46.0)):
+            def builder(track: List[float], freq=freq) -> None:
+                rng = random.Random(320 + index)
+                self._add_note(track, freq, 0.0, 1.20, 0.18, decay=2.4)
+                self._add_note(track, freq * 1.5, 0.05, 1.00, 0.05, decay=3.0)
+                self._add_noise(track, 0.0, 1.10, 0.08, rng, decay=2.8, smooth=0.94)
+            self._register_variant("erosion", index, 1.3, builder)
+
+    def _build_bait(self) -> None:
+        """朱砂落下：短促的「嗒」。"""
+        for index, freq in enumerate((330.0, 294.0)):
+            def builder(track: List[float], freq=freq) -> None:
+                rng = random.Random(510 + index)
+                self._add_note(track, freq, 0.0, 0.24, 0.15, decay=10.0, harmonic=0.3)
+                self._add_noise(track, 0.0, 0.08, 0.10, rng, decay=16.0, smooth=0.5)
+            self._register_variant("bait", index, 0.3, builder)
+
+    def _build_click(self) -> None:
+        """界面点击。"""
+        for index, freq in enumerate((880.0, 940.0)):
+            def builder(track: List[float], freq=freq) -> None:
+                self._add_note(track, freq, 0.0, 0.06, 0.09, decay=18.0)
+            self._register_variant("click", index, 0.08, builder)
+
+    def _build_impacts(self) -> None:
+        """墨灵被吞的下坠、合墨的钟磬、纸面事件的预兆。"""
+
+        def swallow(track: List[float]) -> None:
+            rng = random.Random(701)
+            self._add_glide(track, 210.0, 62.0, 0.0, 0.85, 0.20, decay=3.2)
+            self._add_noise(track, 0.0, 0.30, 0.09, rng, decay=8.0, smooth=0.8)
+
+        def merge(track: List[float]) -> None:
+            for freq in (130.81, 523.25, 784.0, 1046.5):
+                self._add_note(track, freq, 0.0, 1.5, 0.10 if freq > 200 else 0.14, decay=2.2, harmonic=0.15)
+            self._add_note(track, 659.25, 0.18, 1.2, 0.07, decay=2.6)
+
+        def event(track: List[float]) -> None:
+            rng = random.Random(733)
+            self._add_note(track, 98.0, 0.0, 1.5, 0.16, decay=2.6)
+            self._add_note(track, 147.0, 0.04, 1.3, 0.09, decay=3.0)
+            self._add_noise(track, 0.0, 1.2, 0.06, rng, decay=3.0, smooth=0.92)
+
+        self._register_variant("swallow", 0, 1.0, swallow)
+        self._register_variant("merge", 0, 1.7, merge)
+        self._register_variant("event", 0, 1.6, event)
+
+    def _build_music(self) -> None:
+        """胜负的钟磬与低生态的心跳。"""
+
+        def win(track: List[float]) -> None:
             for index, freq in enumerate((523.25, 659.25, 783.99, 1046.5)):
-                self._add_note(track, freq, index * 0.16, 0.9, 0.13, decay=2.6)
+                self._add_note(track, freq, index * 0.22, 1.6, 0.11, decay=2.2, harmonic=0.15)
+            self._add_note(track, 261.63, 0.0, 2.0, 0.06, decay=1.6)
 
-        def build_lose(track: List[float]) -> None:
-            # 失败：缓慢下坠
-            for index, freq in enumerate((220.0, 185.0, 146.83)):
-                self._add_note(track, freq, index * 0.34, 0.95, 0.15, decay=2.8)
+        def lose(track: List[float]) -> None:
+            for index, freq in enumerate((196.0, 164.81, 130.81)):
+                self._add_note(track, freq, index * 0.42, 0.95, 0.14, decay=2.8, harmonic=0.2)
+            rng = random.Random(801)
+            self._add_noise(track, 0.0, 1.6, 0.03, rng, decay=2.4, smooth=0.93)
 
-        def build_click(track: List[float]) -> None:
-            # 界面点击
-            self._add_note(track, 880.0, 0.0, 0.07, 0.10, decay=16.0)
+        def heart(track: List[float]) -> None:
+            # 两下低频「咚」，1.2 秒一循环
+            self._add_note(track, 58.0, 0.00, 0.22, 0.55, attack=0.01, decay=9.0)
+            self._add_note(track, 58.0, 0.30, 0.20, 0.42, attack=0.01, decay=10.0)
 
-        self._register("swish", 0.6, build_swish)
-        self._register("born", 1.0, build_born)
-        self._register("eat", 0.7, build_eat)
-        self._register("crack", 0.35, build_crack)
-        self._register("erosion", 1.4, build_erosion)
-        self._register("bait", 0.4, build_bait)
-        self._register("win", 2.4, build_win)
-        self._register("lose", 1.9, build_lose)
-        self._register("click", 0.1, build_click)
-        self._swish_sound = self.sounds.get("swish")
+        self._register_variant("win", 0, 2.3, win)
+        self._register_variant("lose", 0, 1.9, lose)
+        self._register_variant("heart", 0, 1.25, heart)
 
     # ------------------------------------------------------------------ #
     # 播放
     # ------------------------------------------------------------------ #
+    def _play_sound(self, sound: pygame.mixer.Sound, volume: float) -> None:
+        """把一条音效放到空闲通道上播放。
+
+        先找空闲通道；实在没有就抢占一个。音量在 ``play`` 之前设置，
+        避免「先以旧音量出声、再被改小」造成的一声爆音。
+
+        :param sound: 要播放的音效
+        :type sound: pygame.mixer.Sound
+        :param volume: 音量 0..1
+        :type volume: float
+        """
+        if not self.available:
+            return
+        channel = pygame.mixer.find_channel(False)
+        if channel is None:
+            channel = pygame.mixer.find_channel(True)
+        if channel is None:
+            return
+        channel.set_volume(clamp(volume, 0.0, 1.0))
+        channel.play(sound)
+
     def play(self, name: str, volume: float = 1.0) -> None:
-        """播放一个音效。
+        """播放一个音效（有变体时随机挑一个）。
 
         :param name: 音效名
         :type name: str
         :param volume: 音量 0..1
         :type volume: float
         """
-        if not self.available:
+        pool = self.pools.get(name)
+        if pool:
+            self._play_sound(pool[self._rng.randrange(len(pool))], volume)
             return
         sound = self.sounds.get(name)
-        if sound is None:
+        if sound is not None:
+            self._play_sound(sound, volume)
+
+    def play_eat(self, volume: float = 0.55) -> None:
+        """播放吃光音效，并按「连续收集」的档位逐级升高音高。
+
+        :param volume: 音量 0..1
+        :type volume: float
+        """
+        if not self.available:
             return
-        channel = sound.play()
-        if channel is not None:
-            channel.set_volume(clamp(volume, 0.0, 1.0))
+        pool = self.pools.get("eat")
+        if not pool:
+            return
+        now = pygame.time.get_ticks()
+        if now - self._last_eat_ms > 2200:
+            self._eat_combo = 0
+        else:
+            self._eat_combo = min(self._eat_combo + 1, len(pool) - 1)
+        self._last_eat_ms = now
+        # 音高越高音量略收一点，避免连吃时越来越吵
+        self._play_sound(pool[self._eat_combo], clamp(volume * (1.0 - 0.06 * self._eat_combo), 0.0, 1.0))
 
     def start_swish(self) -> None:
-        """开始循环播放「正在画」的沙沙声。"""
-        if not self.available or self._swish_sound is None:
+        """开始循环播放「正在画」的沙沙声（带淡入）。"""
+        if not self.available or self._swish_channel is None:
             return
-        if self._swish_channel is not None and self._swish_channel.get_busy():
+        if self._swish_channel.get_busy():
             return
-        self._swish_channel = self._swish_sound.play(loops=-1)
-        if self._swish_channel is not None:
-            self._swish_channel.set_volume(0.35)
+        pool = self.pools.get("swish")
+        if not pool:
+            return
+        self._swish_level = 0.0
+        self._swish_channel.set_volume(0.0)
+        self._swish_channel.play(pool[0], loops=-1, fade_ms=90)
+
+    def update_swish(self, level: float, dry: float = 0.0) -> None:
+        """按落笔速度与墨量调整沙沙声的音量（每帧调用）。
+
+        :param level: 0..1，落笔越快越响
+        :type level: float
+        :param dry: 0..1，墨越少声音越干（越轻）
+        :type dry: float
+        """
+        if not self.available or self._swish_channel is None:
+            return
+        target = clamp(level, 0.0, 1.0)
+        # 平滑跟随，避免鼠标速度抖动直接变成音量跳变
+        self._swish_level += (target - self._swish_level) * 0.25
+        self._swish_channel.set_volume(clamp(0.30 * self._swish_level * (1.0 - 0.45 * dry), 0.0, 1.0))
 
     def stop_swish(self) -> None:
-        """停止循环的沙沙声。"""
-        if self._swish_channel is not None:
-            self._swish_channel.stop()
-            self._swish_channel = None
+        """停止循环的沙沙声（带淡出，不「咔」断）。"""
+        if self._swish_channel is None:
+            return
+        self._swish_level = 0.0
+        self._swish_channel.fadeout(110)
+
+    def update_heartbeat(self, level: float) -> None:
+        """按生态值播放/调低心跳声（每帧调用；``level`` 为 0 时停止）。
+
+        :param level: 0..1，生态越低越强
+        :type level: float
+        """
+        if not self.available or self._heart_channel is None:
+            return
+        level = clamp(level, 0.0, 1.0)
+        if level <= 0.02:
+            if self._heart_active:
+                self._heart_channel.fadeout(500)
+                self._heart_active = False
+            return
+        if not self._heart_channel.get_busy():
+            pool = self.pools.get("heart")
+            if not pool:
+                return
+            self._heart_channel.set_volume(0.0)
+            self._heart_channel.play(pool[0], loops=-1, fade_ms=800)
+            self._heart_active = True
+        self._heart_channel.set_volume(clamp(0.08 + 0.14 * level, 0.0, 1.0))
+
+    def stop_all_loops(self) -> None:
+        """停掉笔触与心跳两个循环音（离开对局时清理）。"""
+        self.stop_swish()
+        if self._heart_channel is not None:
+            self._heart_channel.fadeout(300)
+        self._heart_active = False
 
     def dump(self, audio_dir: Path) -> List[str]:
-        """把音效导出为 wav 文件。
+        """把全部音效（含变体）导出为 wav 文件。
 
         :param audio_dir: 输出目录
         :type audio_dir: Path
