@@ -31,7 +31,7 @@ ENTRY = SRC / "main.py"
 RELEASE = ROOT / "release"
 
 APP_NAME = "InkElf"
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.2.0"
 APP_DESCRIPTION = "InkElf - 水墨风窗口化小游戏"
 
 # 未被游戏使用、但可能被 py2exe 顺带扫描进来的模块；
