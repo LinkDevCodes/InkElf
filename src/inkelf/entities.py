@@ -20,8 +20,8 @@ import pygame
 from .config import (
     BAIT_LIFETIME,
     BAIT_RADIUS,
-    BARRIER_HP_DPS,
-    BARRIER_NODE_HP,
+    BARRIER_CLOSED_HP,
+    BARRIER_LIFETIME,
     EROSION_COLOR,
     EROSION_DRIP_FALL_SPEED,
     EROSION_DRIP_LAND_TIME,
@@ -43,6 +43,7 @@ from .config import (
     IMP_PATROL_SPEED_FACTOR,
     IMP_PERCEPTION_MAX,
     IMP_PERCEPTION_MIN,
+    IMP_SPAWN_COOLDOWN,
     IMP_THORN_PAUSE_INTERVAL,
     IMP_THORN_PAUSE_TIME,
     IMP_THORN_RESIST_TIME,
@@ -60,17 +61,12 @@ from .config import (
     STROKE_THORN,
     STROKE_WANDER,
     VERMILION,
-    BAIT_LIFETIME,
-    EROSION_DRIP_FALL_SPEED,
-    EROSION_DRIP_LAND_TIME,
     EROSION_MOTE_GROW,
     IMP_CONTEST_PAUSE,
     IMP_SEPARATION_DIST,
     IMP_SWIM_RADIUS,
     IMP_SWIM_STEER,
     IMP_SWIM_TIME,
-    RESIDUE_BARRIER_BONUS,
-    RESIDUE_BONUS_RADIUS,
 )
 
 from .utils import (
@@ -78,6 +74,7 @@ from .utils import (
     clamp,
     classify_stroke,
     lerp,
+    point_in_polygon,
     point_segment_distance,
     polyline_length,
     smoothstep,
@@ -359,44 +356,64 @@ class InkImp:
             self.begin_fade()
             return
 
-        # ---- 危险感知：附近有墨蚀就逃 ----
-        flee_vec: Optional[pygame.math.Vector2] = None
-        nearest_threat: Optional["InkErosion"] = None
-        nearest_threat_dist = float("inf")
-        for erosion in erosions:
-            if not erosion.alive:
-                continue
-            dist = self.pos.distance_to(erosion.pos)
-            if dist < nearest_threat_dist:
-                nearest_threat_dist = dist
-                nearest_threat = erosion
-        if (nearest_threat is not None
-                and nearest_threat_dist < self.perception + nearest_threat.radius
-                and nearest_threat_dist > 1e-3):
-            away = (self.pos - nearest_threat.pos)
-            flee_vec = away.normalize() if away.length_squared() > 1e-6 else pygame.math.Vector2(1, 0)
-            self.state = IMP_STATE_FLEE
-            self.target = None
+        # ---- 碰到光点就吸收：不论在逃、在巡逻、在争食还是在发愣 ----
+        # 放在状态分支之前，困惑、衰竭、巡逻时的墨灵也会顺手吃掉身下的光点；
+        # 只有刚诞生的 1.5 秒例外（还没「学会吃东西」）。
+        if self.age >= IMP_SPAWN_COOLDOWN:
+            for mote in motes:
+                if not mote.alive:
+                    continue
+                if self.pos.distance_to(mote.pos) < self.eat_radius + mote.radius:
+                    self._eat(mote)
+                    break
 
-        # ---- 觅食：落朱 > 朱砂诱饵 > 光点 ----
-        desired: Optional[pygame.math.Vector2] = None
-        if flee_vec is not None:
-            desired = flee_vec
-        elif lure is not None and self.pos.distance_to(lure[0]) < lure[1]:
+        # ---- 困惑：朱砂刚散，墨灵会愣一下再走 ----
+        if self.state == IMP_STATE_CONFUSED and self.state_timer > 0.0:
+            self.state_timer -= dt
+            self.vel *= math.exp(-3.0 * dt)
+            self.pos += self.vel * dt * 0.25
+            if self.state_timer <= 0.0:
+                self.state = IMP_STATE_WANDER
+            return
+
+        # ---- 朱砂诱惑：压过对墨蚀的恐惧 ----
+        attractor: Optional[pygame.math.Vector2] = None
+        bait: Optional["Bait"] = None
+        if lure is not None and self.pos.distance_to(lure[0]) < lure[1]:
             # 纸面事件「落朱」：所有墨灵都被那大颗朱砂吸引
-            self.state = IMP_STATE_SEEK
-            self.target = None
-            to_lure = lure[0] - self.pos
-            if to_lure.length_squared() > 1e-6:
-                desired = to_lure.normalize()
+            attractor = lure[0]
         else:
             bait = self._nearest_bait(baits)
             if bait is not None:
-                self.state = IMP_STATE_SEEK
-                self.target = bait
-                to_target = bait.pos - self.pos
-                if to_target.length_squared() > 1e-6:
-                    desired = to_target.normalize()
+                attractor = bait.pos
+
+        desired: Optional[pygame.math.Vector2] = None
+        if attractor is not None:
+            # 朱砂面前，墨灵顾不上怕墨蚀，会直直地扑过去
+            self.state = IMP_STATE_SEEK
+            self.target = bait
+            to_attractor = attractor - self.pos
+            if to_attractor.length_squared() > 1e-6:
+                desired = to_attractor.normalize()
+        else:
+            # ---- 危险感知：附近有墨蚀就逃 ----
+            nearest_threat: Optional["InkErosion"] = None
+            nearest_threat_dist = float("inf")
+            for erosion in erosions:
+                if not erosion.alive:
+                    continue
+                dist = self.pos.distance_to(erosion.pos)
+                if dist < nearest_threat_dist:
+                    nearest_threat_dist = dist
+                    nearest_threat = erosion
+            if (nearest_threat is not None
+                    and nearest_threat_dist < self.perception + nearest_threat.radius
+                    and nearest_threat_dist > 1e-3):
+                away = (self.pos - nearest_threat.pos)
+                flee_vec = away.normalize() if away.length_squared() > 1e-6 else pygame.math.Vector2(1, 0)
+                self.state = IMP_STATE_FLEE
+                self.target = None
+                desired = flee_vec
             else:
                 mote = self._nearest_mote(motes, skip_farthest=(self.kind == STROKE_LOOP))
                 if mote is not None:
@@ -405,8 +422,6 @@ class InkImp:
                     to_target = mote.pos - self.pos
                     if to_target.length_squared() > 1e-6:
                         desired = to_target.normalize()
-                    if to_target.length() < self.eat_radius + mote.radius:
-                        self._eat(mote)
                 else:
                     desired = self._idle_behavior(dt)
 
@@ -777,6 +792,12 @@ class InkErosion:
         self.speed = rng.uniform(9.0, 24.0)
         #: 纸面事件（纸裂）用的基准速度；游戏层会临时改写 ``speed``
         self.base_speed: float = self.speed
+        #: 被开放屏障弹开的次数，累计到 ``EROSION_BOUNCE_LIMIT`` 就消散
+        self.bounces: int = 0
+        #: 距离下一次可以被弹开还有多久（防止同一瞬间重复计数）
+        self.bounce_cd: float = 0.0
+        #: 身在闭合屏障内部时由游戏层刷新；> 0 表示正在减速
+        self.slow_timer: float = 0.0
         # 墨蚀没有目标时朝纸心慢慢漂
         center = pygame.math.Vector2(SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2)
         direction = center - self.pos
@@ -822,6 +843,8 @@ class InkErosion:
         :type imps: Sequence[InkImp]
         """
         self.age += dt
+        self.bounce_cd = max(0.0, self.bounce_cd - dt)
+        self.slow_timer = max(0.0, self.slow_timer - dt)
         if self.retreating:
             # 胜利演出：墨蚀一边缩一边退到纸边
             self.radius = max(0.0, self.radius - 26.0 * dt)
@@ -953,29 +976,46 @@ class InkErosion:
 
 
 class Barrier:
-    """屏障：玩家画下的一道墨线，能挡住墨蚀、轻推墨灵。
+    """屏障：玩家画下的一道墨线，有两种完全不同的用法。
 
-    每个重采样后的节点都有独立耐久；被墨蚀啃到时逐点掉血，
-    节点耐久归零就「断」掉，视觉上从断口处变淡、化成墨屑。
+    * **不闭合的线**：像一道堤坝。墨蚀撞上来会被弹开，同一道线被墨蚀
+      碰到两次就碎成墨屑；同一团墨蚀被弹开三次，会直接消散。
+    * **闭合的圈**：像一个墨笼。墨蚀在圈内速度变慢，圈本身有 100 点血，
+      圈内每多一团墨蚀，每秒就多扣 1.5 点血，血尽即散。
 
-    :ivar points: 节点坐标
-    :ivar hp: 与 ``points`` 一一对应的耐久
+    两种屏障都只存在 10 秒；血量与剩余时间都不在界面上显示，只靠线条
+    在最后 1.2 秒变淡来暗示。
+
+    :ivar points: 节点坐标（闭合时末尾重复首点，方便按线段遍历）
+    :ivar closed: 是否为闭合圈
+    :ivar hp: 剩余血量（只有闭合屏障有意义）
+    :ivar life: 剩余存在时间（秒）
+    :ivar contacts: 被墨蚀接触的次数（只有开放屏障用于计数）
     """
 
-    def __init__(self, points: Sequence[Sequence[float]], hp_bonus: float = 1.0) -> None:
+    def __init__(self, points: Sequence[Sequence[float]], closed: bool = False) -> None:
         """创建一道屏障。
 
         :param points: 重采样后的节点坐标
         :type points: Sequence[Sequence[float]]
-        :param hp_bonus: 节点耐久倍率；画在遗墨上时略高一些
-        :type hp_bonus: float
+        :param closed: 笔迹是否首尾相接、围成一个圈
+        :type closed: bool
         """
         self.points: List[Tuple[float, float]] = [(float(p[0]), float(p[1])) for p in points]
-        self.hp_bonus: float = max(1.0, float(hp_bonus))
-        # 每个节点的满耐久（draw / damage 都以它为基准换算比例）
-        self.node_hp: float = BARRIER_NODE_HP * self.hp_bonus
-        self.hp: List[float] = [self.node_hp for _ in self.points]
+        if closed and len(self.points) >= 3:
+            # 首尾接上：末点重复首点，之后所有遍历都按「线段列表」处理
+            first, last = self.points[0], self.points[-1]
+            if math.hypot(first[0] - last[0], first[1] - last[1]) > 0.5:
+                self.points.append(first)
+        self.closed: bool = bool(closed) and len(self.points) >= 4
+        self.hp: float = BARRIER_CLOSED_HP if self.closed else 0.0
+        self.life: float = BARRIER_LIFETIME
         self.age: float = 0.0
+        self.contacts: int = 0
+        self.alive: bool = True
+        # 闭合屏障的「圈内淡墨」贴图，第一次绘制时才生成（避免测试环境没有显示表面）
+        self._wash: Optional[pygame.Surface] = None
+        self._wash_rect: pygame.Rect = pygame.Rect(0, 0, 1, 1)
 
     @property
     def length(self) -> float:
@@ -984,39 +1024,35 @@ class Barrier:
 
     @property
     def solid(self) -> bool:
-        """是否还有至少两个活着的节点。"""
-        return sum(1 for value in self.hp if value > 0.0) >= 2
+        """是否还存在且至少有两个节点。"""
+        return self.alive and len(self.points) >= 2
+
+    @property
+    def fade(self) -> float:
+        """剩余寿命带来的淡出系数：最后 1.2 秒逐渐变淡。"""
+        return clamp(self.life / 1.2, 0.0, 1.0)
 
     def update(self, dt: float) -> None:
-        """推进屏障自身的计时（目前仅用于细微的视觉抖动）。
+        """推进屏障寿命；10 秒一到自动消失（血量不显示在界面上）。
 
         :param dt: 帧间隔（秒）
         :type dt: float
         """
         self.age += dt
+        self.life -= dt
+        if self.life <= 0.0:
+            self.life = 0.0
+            self.alive = False
 
-    def damage(self, erosion: "InkErosion", dt: float) -> List[Tuple[float, float]]:
-        """让墨蚀啃咬与它重叠的节点。
+    def contains(self, point: Sequence[float]) -> bool:
+        """判断一个点是否落在闭合屏障围出的圈内。
 
-        :param erosion: 正在接触的墨蚀
-        :type erosion: InkErosion
-        :param dt: 帧间隔（秒）
-        :type dt: float
-        :return: 本次被彻底啃断的节点坐标
-        :rtype: List[Tuple[float, float]]
+        :param point: 待判断的位置
+        :type point: Sequence[float]
+        :return: 是否在圈内；开放屏障永远返回 ``False``
+        :rtype: bool
         """
-        broken: List[Tuple[float, float]] = []
-        for index, point in enumerate(self.points):
-            if self.hp[index] <= 0.0:
-                continue
-            dist = math.hypot(point[0] - erosion.pos.x, point[1] - erosion.pos.y)
-            if dist > erosion.radius + 8.0:
-                continue
-            self.hp[index] -= BARRIER_HP_DPS * dt
-            if self.hp[index] <= 0.0:
-                self.hp[index] = 0.0
-                broken.append(point)
-        return broken
+        return self.closed and point_in_polygon(point, self.points)
 
     def push_out(self, pos: pygame.math.Vector2, radius: float) -> Optional[pygame.math.Vector2]:
         """把一个圆形实体推到屏障之外。
@@ -1031,8 +1067,6 @@ class Barrier:
         best_push: Optional[pygame.math.Vector2] = None
         best_dist = float("inf")
         for index in range(1, len(self.points)):
-            if self.hp[index] <= 0.0 or self.hp[index - 1] <= 0.0:
-                continue
             a = self.points[index - 1]
             b = self.points[index]
             dist = point_segment_distance((pos.x, pos.y), a, b)
@@ -1058,28 +1092,46 @@ class Barrier:
                 best_push = push
         return best_push
 
+    def _build_wash(self) -> None:
+        """生成「圈内淡墨」的半透明贴图（只生成一次，之后按寿命整体变淡）。"""
+        xs = [point[0] for point in self.points]
+        ys = [point[1] for point in self.points]
+        rect = pygame.Rect(
+            int(min(xs)) - 4,
+            int(min(ys)) - 4,
+            max(9, int(max(xs) - min(xs)) + 9),
+            max(9, int(max(ys) - min(ys)) + 9),
+        )
+        self._wash_rect = rect
+        wash = pygame.Surface(rect.size, pygame.SRCALPHA)
+        local = [(x - rect.x, y - rect.y) for x, y in self.points]
+        # 只有 3% 左右的墨色：远看是一块被圈住的纸，近看能辨认出边界
+        pygame.draw.polygon(wash, (*INK, 8), local)
+        self._wash = wash
+
     def draw(self, surface: pygame.Surface) -> None:
-        """画出屏障：完好的地方是浓墨，破损处向纸色变淡。
+        """画出屏障：开放的是墨线，闭合的是「一圈墨边 + 极淡的圈内墨色」。
+
+        血量不显示，只有最后 1.2 秒线条慢慢变淡，提醒它快散了。
 
         :param surface: 目标画布
         :type surface: pygame.Surface
         """
-        for index in range(1, len(self.points)):
-            hp_a = self.hp[index - 1]
-            hp_b = self.hp[index]
-            if hp_a <= 0.0 and hp_b <= 0.0:
-                continue
-            ratio = min(hp_a, hp_b) / self.node_hp
-            color = blend(PAPER, INK, clamp(ratio, 0.0, 1.0) ** 0.7)
-            width = max(1, int(2.0 + 5.0 * ratio))
-            pygame.draw.line(surface, color, self.points[index - 1], self.points[index], width)
-        # 完好的节点上补一点浓墨，显得更像毛笔画出来的
-        for index, point in enumerate(self.points):
-            ratio = self.hp[index] / self.node_hp
-            if ratio <= 0.0:
-                continue
-            pygame.draw.circle(surface, blend(PAPER, INK, ratio), (int(point[0]), int(point[1])),
-                               max(1, int(1.0 + 2.5 * ratio)))
+        if len(self.points) < 2 or self.fade <= 0.0:
+            return
+        fade = self.fade
+        ink_color = blend(PAPER, INK, 0.88 * fade)
+        if self.closed:
+            if self._wash is None:
+                self._build_wash()
+            if self._wash is not None:
+                self._wash.set_alpha(int(255 * fade))
+                surface.blit(self._wash, self._wash_rect.topleft)
+            pygame.draw.lines(surface, ink_color, True,
+                              [(int(x), int(y)) for x, y in self.points], 3)
+            return
+        pygame.draw.lines(surface, ink_color, False,
+                          [(int(x), int(y)) for x, y in self.points], 4)
 
 
 class Bait:
@@ -1115,12 +1167,25 @@ class Bait:
         self.lure_radius = BAIT_RADIUS if lure_radius is None else lure_radius
         self.alive = True
 
-    def update(self, dt: float) -> None:
+    @property
+    def consumable(self) -> bool:
+        """是否是「碰到就消失」的小朱砂（纸面事件的大朱砂不算）。"""
+        return not self.big
+
+    def update(self, dt: float, has_imp: bool = False) -> None:
         """推进诱饵的寿命。
+
+        普通朱砂点在没有墨灵靠近吸引圈时才会老化，最多存在 5 秒；
+        一旦有墨灵在圈内，它就一直亮着，直到被触碰带走。大朱砂（落朱）
+        按纸面事件的持续时间正常倒计时。
 
         :param dt: 帧间隔（秒）
         :type dt: float
+        :param has_imp: 吸引圈内是否已经有墨灵
+        :type has_imp: bool
         """
+        if self.consumable and has_imp:
+            return
         self.age += dt
         if self.age >= self.life:
             self.alive = False

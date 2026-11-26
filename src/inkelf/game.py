@@ -20,7 +20,11 @@ import pygame
 
 from .config import (
     BAIT_COST,
+    BARRIER_BOUNCE_COOLDOWN,
+    BARRIER_CLOSED_DRAIN,
+    BARRIER_CLOSED_SLOW,
     BARRIER_COST_PER_PX,
+    BARRIER_OPEN_BREAK_CONTACTS,
     BRUSH_BAIT,
     BRUSH_BARRIER,
     BRUSH_IMP,
@@ -31,6 +35,7 @@ from .config import (
     ECO_DECAY,
     ECO_MAX,
     EROSION_COLOR,
+    EROSION_BOUNCE_LIMIT,
     EROSION_DRIP_CHANCE,
     EROSION_DRIP_START_TIME,
     EROSION_ECO_PENALTY,
@@ -84,8 +89,6 @@ from .config import (
     MOTE_SPAWN_INTERVAL,
     PAPER,
     PAPER_DEEP,
-    RESIDUE_BARRIER_BONUS,
-    RESIDUE_BONUS_RADIUS,
     ROUND_TIME,
     SCREEN_HEIGHT,
     SCREEN_WIDTH,
@@ -105,6 +108,7 @@ from .utils import (
     clamp,
     classify_stroke,
     point_segment_distance,
+    polyline_is_closed,
     polyline_length,
     resample_polyline,
     segment_intersection,
@@ -685,7 +689,7 @@ class Game:
             self._show_hint("stroke_kind", "不同的笔势，会造出不同的墨灵。")
 
     def _commit_barrier_stroke(self) -> None:
-        """结算屏障笔：把连续笔迹重采样成带耐久的墨线。"""
+        """结算屏障笔：首尾相接画成圈，就是「笼」；没接上，就是「堤」。"""
         if len(self.stroke_points) < 2:
             return
         length = polyline_length(self.stroke_points)
@@ -694,25 +698,15 @@ class Game:
         points = resample_polyline(self.stroke_points, 9.0)
         if len(points) < 2:
             return
-        # 画在遗墨上：墨吃进旧痕里，节点更结实一点
-        barrier = Barrier(points, hp_bonus=self._residue_barrier_bonus(points))
+        closed = polyline_is_closed(points)
+        barrier = Barrier(points, closed=closed)
         self.barriers.append(barrier)
         self.stats["barrier_len"] += barrier.length
         self.record_strokes.append((list(self.stroke_points), BRUSH_BARRIER))
-
-    def _residue_barrier_bonus(self, points: Sequence[Sequence[float]]) -> float:
-        """检查屏障是否落在遗墨上，返回节点耐久倍率。
-
-        :param points: 屏障节点
-        :type points: Sequence[Sequence[float]]
-        :return: 耐久倍率（落在遗墨上为 ``RESIDUE_BARRIER_BONUS``，否则 1.0）
-        :rtype: float
-        """
-        for residue in self.residues:
-            for point in points:
-                if math.hypot(point[0] - residue.pos.x, point[1] - residue.pos.y) < RESIDUE_BONUS_RADIUS:
-                    return RESIDUE_BARRIER_BONUS
-        return 1.0
+        if closed:
+            self._show_hint("first_closed_barrier", "圈起来的墨蚀会慢下来，圈也会被它磨掉。")
+        else:
+            self._show_hint("first_open_barrier", "不闭合的线能把墨蚀弹开，撞两次就散了。")
 
     def _place_bait(self, pos: Tuple[float, float]) -> None:
         """放置一颗朱砂诱饵。
@@ -913,7 +907,12 @@ class Game:
         for mote in self.motes:
             mote.update(dt)
         for bait in self.baits:
-            bait.update(dt)
+            # 圈里只要有墨灵在靠近，朱砂就不会自然熄灭，等它来碰
+            has_imp = any(
+                imp.alive and imp.fading is None and imp.pos.distance_to(bait.pos) < bait.lure_radius
+                for imp in self.imps
+            )
+            bait.update(dt, has_imp=has_imp)
         for residue in self.residues:
             residue.update(dt)
         self.residues = [item for item in self.residues if item.alive]
@@ -929,9 +928,9 @@ class Game:
             self._apply_crack_to_imp(imp)
             imp.trail_limit = trail_limit
             imp.update(dt, self.motes, self.baits, self.erosions, self.play_rect, lure)
-            self._push_imp_from_barriers(imp)
             self._sample_imp_path(imp)
 
+        self._resolve_bait_contacts()
         self._update_imp_interactions(dt)
         self._update_effects(dt)
         self._resolve_interactions(dt)
@@ -992,17 +991,31 @@ class Game:
     # ================================================================== #
     # 交互结算
     # ================================================================== #
-    def _push_imp_from_barriers(self, imp: InkImp) -> None:
-        """让屏障轻轻推开墨灵（墨灵可以被困住，但不会被卡死）。
-
-        :param imp: 墨灵
-        :type imp: InkImp
-        """
-        for barrier in self.barriers:
-            push = barrier.push_out(imp.pos, imp.radius)
-            if push is not None:
-                imp.pos += push
-                imp.vel *= 0.86
+    def _resolve_bait_contacts(self) -> None:
+        """墨灵碰到朱砂诱饵：诱饵当场化作一小片朱红，消失不见。"""
+        for bait in self.baits:
+            if not bait.alive or not bait.consumable:
+                continue
+            for imp in self.imps:
+                if not imp.alive or imp.eaten or imp.fading is not None:
+                    continue
+                if imp.pos.distance_to(bait.pos) < imp.radius + bait.radius + 2.0:
+                    bait.alive = False
+                    imp.target = None
+                    imp.state = IMP_STATE_CONFUSED
+                    imp.state_timer = 0.5
+                    self.sound.play("swallow", 0.35)
+                    for _ in range(6):
+                        angle = self.rng.uniform(0.0, math.tau)
+                        speed = self.rng.uniform(18.0, 52.0)
+                        self.particles.append(Particle(
+                            bait.pos,
+                            (math.cos(angle) * speed, math.sin(angle) * speed),
+                            self.rng.uniform(0.9, 2.0),
+                            self.rng.uniform(0.25, 0.55),
+                            VERMILION,
+                        ))
+                    break
 
     def _sample_imp_path(self, imp: InkImp) -> None:
         """按距离采样墨灵路径，供结算时的生态图使用。
@@ -1059,16 +1072,14 @@ class Game:
             imp.ate_this_frame = False
             imp.last_eaten_pos = None
 
-        # ---- 2. 墨蚀啃屏障 ----
-        for erosion in self.erosions:
-            if erosion.retreating or not erosion.alive:
+        # ---- 2. 墨蚀与屏障：开放屏障反弹墨蚀，闭合屏障把墨蚀关慢并磨血 ----
+        for barrier in list(self.barriers):
+            if not barrier.alive:
                 continue
-            for barrier in self.barriers:
-                if self._barrier_touching(erosion, barrier):
-                    self._show_hint("first_wear", "屏障会磨损，墨池会恢复。")
-                for point in barrier.damage(erosion, dt):
-                    self._spawn_crumbs(point, 9)
-                    self.sound.play("crack", 0.4)
+            if barrier.closed:
+                self._resolve_closed_barrier(barrier, dt)
+            else:
+                self._resolve_open_barrier(barrier)
 
         # ---- 3. 墨蚀吞光点、吞墨灵 ----
         for erosion in self.erosions:
@@ -1103,22 +1114,81 @@ class Game:
                 self.eco = max(0.0, self.eco - EROSION_ECO_PENALTY)
                 self.sound.play("erosion", 0.5)
 
-    def _barrier_touching(self, erosion: InkErosion, barrier: Barrier) -> bool:
-        """判断墨蚀是否正在啃咬屏障。
+    def _resolve_closed_barrier(self, barrier: Barrier, dt: float) -> None:
+        """闭合屏障：圈内的墨蚀减速，并按「圈内墨蚀数量」磨掉屏障血量。
 
-        :param erosion: 墨蚀
-        :type erosion: InkErosion
-        :param barrier: 屏障
+        一道闭合屏障有 100 点血；每有一团墨蚀待在圈里，每秒就被磨掉
+        1.5 点。血量磨完，屏障散成墨屑。
+
+        :param barrier: 闭合屏障
         :type barrier: Barrier
-        :return: 是否接触
-        :rtype: bool
+        :param dt: 帧间隔（秒）
+        :type dt: float
         """
-        for index, point in enumerate(barrier.points):
-            if barrier.hp[index] <= 0.0:
+        inside = 0
+        for erosion in self.erosions:
+            if not erosion.alive or erosion.retreating:
                 continue
-            if math.hypot(point[0] - erosion.pos.x, point[1] - erosion.pos.y) < erosion.radius + 8.0:
-                return True
-        return False
+            if not barrier.contains(erosion.pos):
+                continue
+            inside += 1
+            # 下一帧的速度计算会读到这个计时，把圈内速度压到 55%
+            erosion.slow_timer = 0.12
+        if inside <= 0:
+            return
+        barrier.hp -= BARRIER_CLOSED_DRAIN * inside * dt
+        if barrier.hp <= 0.0:
+            barrier.hp = 0.0
+            barrier.alive = False
+            self.sound.play("crack", 0.55)
+            self._show_hint("closed_barrier_broken", "圈被磨穿了，墨蚀会散出来。")
+
+    def _resolve_open_barrier(self, barrier: Barrier) -> None:
+        """开放屏障：把撞上来的墨蚀弹开；线本身接触两次就碎。
+
+        * 每弹开一次，墨蚀记一次「反弹」，累计 3 次直接消散；
+        * 同一道线被墨蚀接触 2 次后碎成墨屑；
+        * 用 0.35 秒的冷却，避免同一团墨蚀在同一处连续计数。
+
+        :param barrier: 开放屏障
+        :type barrier: Barrier
+        """
+        for erosion in list(self.erosions):
+            if not barrier.alive:
+                break
+            if not erosion.alive or erosion.retreating or erosion.bounce_cd > 0.0:
+                continue
+            push = barrier.push_out(erosion.pos, erosion.radius)
+            if push is None:
+                continue
+            # 推出去，再沿碰撞法线反弹；加一点随机偏转，免得来回弹得死板
+            erosion.pos += push * 1.2
+            normal = push.normalize() if push.length_squared() > 1e-9 else pygame.math.Vector2(0.0, -1.0)
+            angle = self.rng.uniform(-0.5, 0.5)
+            cosine, sine = math.cos(angle), math.sin(angle)
+            erosion.heading = pygame.math.Vector2(
+                normal.x * cosine - normal.y * sine,
+                normal.x * sine + normal.y * cosine,
+            )
+            erosion.bounce_cd = BARRIER_BOUNCE_COOLDOWN
+            erosion.bounces += 1
+            barrier.contacts += 1
+            self.sound.play("crack", 0.35)
+            self._spawn_crumbs((erosion.pos.x, erosion.pos.y), 4)
+
+            # 线被磨到极限：碎成墨屑（墨屑在 _cleanup 里统一补）
+            if barrier.contacts >= BARRIER_OPEN_BREAK_CONTACTS:
+                barrier.alive = False
+                self.sound.play("crack", 0.5)
+                self._show_hint("open_barrier_shatter", "线碎了——再画一道，或者干脆画成一个圈。")
+                break
+
+            # 同一团墨蚀被弹开三次：直接消散，不扣生态
+            if erosion.bounces >= EROSION_BOUNCE_LIMIT:
+                erosion.alive = False
+                self._spawn_erosion_burst(erosion.pos)
+                self.sound.play("swallow", 0.5)
+                self._show_hint("erosion_bounced", "被弹开三次，墨蚀就散了。")
 
     def _cleanup(self) -> None:
         """移除本帧死亡的实体，并为它们的死亡补上演出与记录。"""
@@ -1290,16 +1360,21 @@ class Game:
             imp.speed = imp.base_speed
 
     def _apply_crack_to_erosion(self, erosion: InkErosion) -> None:
-        """纸裂期间，沿着折痕的墨蚀会更快。
+        """纸裂与闭合屏障会改变墨蚀的速度。
+
+        纸裂期间沿折痕的墨蚀更快；待在闭合屏障圈里的墨蚀更慢。
+        两者叠加时直接相乘。
 
         :param erosion: 墨蚀
         :type erosion: InkErosion
         """
+        factor = 1.0
         if self.event_active and self.event_kind == EVENT_CRACK and \
                 self._crack_distance(erosion.pos) < EVENT_CRACK_AFFECT_RADIUS * 2.0:
-            erosion.speed = erosion.base_speed * EVENT_CRACK_FAST
-        else:
-            erosion.speed = erosion.base_speed
+            factor *= EVENT_CRACK_FAST
+        if erosion.slow_timer > 0.0:
+            factor *= BARRIER_CLOSED_SLOW
+        erosion.speed = erosion.base_speed * factor
 
     def _update_heartbeat(self, dt: float) -> None:
         """生态值低时，让心跳低频跟着绷紧。

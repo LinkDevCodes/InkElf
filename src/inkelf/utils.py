@@ -15,6 +15,8 @@ from typing import (
 )
 
 from .config import (
+    BARRIER_CLOSE_GAP,
+    BARRIER_CLOSE_MIN_LEN,
     STROKE_DEW,
     STROKE_DEW_LEN,
     STROKE_LOOP,
@@ -277,6 +279,62 @@ def classify_stroke(points: Sequence[Sequence[float]]) -> str:
     if sharp >= STROKE_THORN_TURNS:
         return STROKE_THORN
     return STROKE_WANDER
+
+
+def polyline_is_closed(
+    points: Sequence[Sequence[float]],
+    max_gap: float = BARRIER_CLOSE_GAP,
+    min_length: float = BARRIER_CLOSE_MIN_LEN,
+) -> bool:
+    """判断一笔是否画成了「闭合圈」（屏障笔用）。
+
+    和 ``classify_stroke`` 的环灵判定不同：这里只看首尾是否接上、
+    周长是否够长，不要求形状像圆——玩家画个方框、椭圆都算闭合。
+
+    :param points: 重采样后的笔迹点
+    :type points: Sequence[Sequence[float]]
+    :param max_gap: 首尾距离上限（像素）
+    :type max_gap: float
+    :param min_length: 判定闭合所需的最短周长
+    :type min_length: float
+    :return: 是否闭合
+    :rtype: bool
+    """
+    if len(points) < 4:
+        return False
+    if polyline_length(points) < min_length:
+        return False
+    first, last = points[0], points[-1]
+    gap = math.hypot(last[0] - first[0], last[1] - first[1])
+    return gap <= max_gap
+
+
+def point_in_polygon(
+    point: Sequence[float],
+    polygon: Sequence[Sequence[float]],
+) -> bool:
+    """射线法判断点是否落在多边形内部（闭合屏障的「圈内」判定）。
+
+    :param point: 待判断的点
+    :type point: Sequence[float]
+    :param polygon: 多边形顶点；首尾重复或不重复都可以
+    :type polygon: Sequence[Sequence[float]]
+    :return: 点是否在多边形内
+    :rtype: bool
+    """
+    count = len(polygon)
+    if count < 3:
+        return False
+    x, y = float(point[0]), float(point[1])
+    inside = False
+    for index in range(count):
+        x1, y1 = float(polygon[index][0]), float(polygon[index][1])
+        x2, y2 = float(polygon[(index + 1) % count][0]), float(polygon[(index + 1) % count][1])
+        if (y1 > y) != (y2 > y):
+            cross_x = x1 + (y - y1) * (x2 - x1) / (y2 - y1)
+            if x < cross_x:
+                inside = not inside
+    return inside
 
 
 def segment_intersection(

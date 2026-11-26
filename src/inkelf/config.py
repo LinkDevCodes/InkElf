@@ -55,6 +55,7 @@ IMP_PERCEPTION_MIN: float = 150.0     # 曲率低 → 感知小
 IMP_PERCEPTION_MAX: float = 430.0     # 曲率高 → 感知大
 IMP_INK_MAX: float = 100.0      # 墨灵体内墨量上限
 IMP_EXHAUSTED_INK: float = 22.0  # 低于该墨量进入衰竭状态
+IMP_SPAWN_COOLDOWN: float = 1.5  # 刚诞生时的进食冷却（此期间碰到光点也不吸收）
 
 # ---- 光点 ----
 MOTE_LIMIT: int = 7             # 同屏光点上限
@@ -72,11 +73,20 @@ EROSION_LIMIT: int = 12            # 同屏上限
 EROSION_ECO_PENALTY: float = 8.0   # 墨灵被吞时生态的损失
 
 # ---- 屏障 ----
-BARRIER_NODE_HP: float = 100.0     # 每个节点的耐久
-BARRIER_HP_DPS: float = 20.0       # 被墨蚀接触时每秒掉血
+# 屏障分两种：不闭合的折线会「反弹」墨蚀，闭合的圈会把墨蚀关在里面慢慢磨掉。
+# 两种屏障都最多存在 10 秒，血量与剩余时间都不在界面上显示。
+BARRIER_LIFETIME: float = 10.0          # 两种屏障的最长存在时间
+BARRIER_CLOSED_HP: float = 100.0        # 一道闭合屏障的总血量
+BARRIER_CLOSED_DRAIN: float = 1.5       # 圈内每个墨蚀每秒扣掉的血量
+BARRIER_CLOSED_SLOW: float = 0.55       # 墨蚀在闭合屏障内的速度倍率
+BARRIER_OPEN_BREAK_CONTACTS: int = 2    # 同一道反弹屏障被墨蚀接触几次后破碎
+BARRIER_BOUNCE_COOLDOWN: float = 0.35   # 同一墨蚀两次被弹开之间的最小间隔
+EROSION_BOUNCE_LIMIT: int = 3           # 一团墨蚀被弹开几次后直接消散
+BARRIER_CLOSE_GAP: float = 46.0         # 首尾距离不超过此值，才考虑算闭合
+BARRIER_CLOSE_MIN_LEN: float = 150.0    # 判定闭合所需的最短周长
 
 # ---- 诱饵 ----
-BAIT_LIFETIME: float = 12.0        # 朱砂诱饵存在时间
+BAIT_LIFETIME: float = 5.0         # 朱砂诱饵在「圈内没有墨灵」时的最长存在时间
 BAIT_RADIUS: float = 220.0         # 吸引半径
 
 # ---- 四笔势（MVP 0.2：只用生灵笔，笔迹形状决定墨灵个性） ----
@@ -123,8 +133,6 @@ MERGE_CHANCE_PER_SEC: float = 0.10    # 每秒触发概率（每局最多一次�
 # ---- 遗墨 ----
 RESIDUE_INK_LIFE: float = 2.0         # 自然消散留下的淡墨停留时间
 RESIDUE_STAIN_LIFE: float = 5.0       # 被吞后留下的紫黑污渍停留时间
-RESIDUE_BARRIER_BONUS: float = 1.35   # 屏障画在遗墨上，节点耐久加成
-RESIDUE_BONUS_RADIUS: float = 28.0    # 遗墨影响屏障节点的半径
 
 # ---- 墨蚀的两种形态 ----
 EROSION_FORM_SLOW: str = "slow"       # 漫蚀：从边缘慢慢漂向光点或墨灵

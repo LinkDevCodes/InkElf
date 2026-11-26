@@ -31,9 +31,21 @@ assets/ 下的程序化产物以 CC BY 4.0 发布，见 assets/LICENSE-ASSETS.md
 from __future__ import annotations
 
 import argparse
+import os
 import random
 import sys
 from typing import Optional, Sequence
+
+# --- 打包（py2exe）后的运行环境修正 --------------------------------------
+# 冻结后 pygame 以真实目录形式放在 exe 旁边（见 build.py），而游戏自身在
+# library.zip 里。这里把 exe 所在目录放到 sys.path 最前面，保证 import
+# pygame 优先命中旁边那份拷贝——zip 里的 pygame 无法定位自己的 DLL。
+if getattr(sys, "frozen", False):  # pragma: no cover - 仅在打包后执行
+    _exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+    if _exe_dir and _exe_dir not in sys.path:
+        sys.path.insert(0, _exe_dir)
+    os.add_dll_directory(_exe_dir)
+    del _exe_dir
 
 try:  # pragma: no cover - 仅在缺少依赖时触发
     import pygame
