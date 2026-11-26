@@ -1,0 +1,1347 @@
+"""游戏主体。
+
+一局游戏的状态机（标题 / 对局 / 演出 / 结算）、输入处理、实体调度、
+交互结算、HUD 与结算生态图都在这里。程序入口在 ``src/main.py``。"""
+
+from __future__ import annotations
+
+import math
+import random
+import time
+from typing import (
+    Dict,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+)
+
+import pygame
+
+from .config import (
+    BAIT_COST,
+    BARRIER_COST_PER_PX,
+    BRUSH_BAIT,
+    BRUSH_BARRIER,
+    BRUSH_IMP,
+    BRUSH_KEYS,
+    BRUSH_NAMES,
+    CAPTION,
+    ECO_DECAY,
+    ECO_MAX,
+    EROSION_COLOR,
+    EROSION_ECO_PENALTY,
+    EROSION_INITIAL,
+    EROSION_LIMIT,
+    EROSION_SPAWN_INTERVAL,
+    EROSION_START_TIME,
+    EXPORT_DIR,
+    FPS,
+    IMP_COST_BASE,
+    IMP_COST_EXTRA_MAX,
+    IMP_COST_PER_PX,
+    IMP_LIMIT,
+    IMP_MIN_STROKE_LEN,
+    INK,
+    INK_MAX,
+    INK_REGEN,
+    INK_START,
+    MOTE_ECO,
+    MOTE_LIMIT,
+    MOTE_SCORE,
+    MOTE_SPAWN_INTERVAL,
+    PAPER,
+    ROUND_TIME,
+    SCREEN_HEIGHT,
+    SCREEN_WIDTH,
+    STATE_PLAYING,
+    STATE_RESULT,
+    STATE_TITLE,
+    VERMILION,
+    VERSION,
+    WIN_SCORE,
+)
+
+from .utils import (
+    blend,
+    clamp,
+    polyline_length,
+    resample_polyline,
+)
+
+from .fonts import (
+    FontBook,
+)
+
+from .art import (
+    ArtFactory,
+)
+
+from .sound import (
+    SoundBank,
+)
+
+from .entities import (
+    Bait,
+    Barrier,
+    FloatingGlyph,
+    Hint,
+    InkErosion,
+    InkImp,
+    LightMote,
+    Particle,
+)
+
+class Game:
+    """《墨生》的主控制器：状态机、输入、实体更新与全部绘制。
+
+    一局的流程是 ``标题 → 对局 → 结算``；对局内再用时间推进节奏：
+    0–10 秒安静开场，10–30 秒第一只墨灵，30 秒起墨蚀登场，
+    120 秒后进入压力高潮，180 秒或 300 分获胜。
+    """
+
+    def __init__(self, seed: Optional[int] = None, mute: bool = False) -> None:
+        """初始化窗口、字体、程序化资源与音频。
+
+        :param seed: 随机种子；``None`` 表示每局随机
+        :type seed: Optional[int]
+        :param mute: 是否静音
+        :type mute: bool
+        """
+        pygame.display.set_caption(CAPTION)
+        surface = pygame.display.get_surface()
+        if surface is None:  # pragma: no cover - 正常流程下已经 set_mode
+            surface = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+        self.screen: pygame.Surface = surface
+        self.clock = pygame.time.Clock()
+        #: 胜负演出的全屏色雾（首次使用时才分配，避免常驻显存）
+        self._wash: Optional[pygame.Surface] = None
+        self.rng = random.Random(seed if seed is not None else random.randrange(1 << 30))
+        self.seed = seed
+        self.mute = mute
+
+        # ---- 资源 ----
+        self.fonts = FontBook()
+        self.art = ArtFactory(self.rng, self.fonts)
+        self.art.build()
+        self.sound = SoundBank(enabled=not mute)
+
+        # ---- 纸面上的可活动区域（避开顶部 HUD 和底部笔栏） ----
+        self.play_rect = pygame.Rect(36, 98, SCREEN_WIDTH - 72, SCREEN_HEIGHT - 98 - 158)
+
+        # ---- 运行状态 ----
+        self.running: bool = True
+        self.state: str = STATE_TITLE
+        self.title_age: float = 0.0
+        self.cursor: Tuple[float, float] = (SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2)
+        self.mouse_down: bool = False
+
+        # ---- 底部三支笔的点击热区 ----
+        bar_y = SCREEN_HEIGHT - 74
+        self.brush_rects: List[pygame.Rect] = [
+            pygame.Rect(56 + index * 132, bar_y - 30, 122, 60) for index in range(3)
+        ]
+
+        # ---- 结算按钮热区（绘制时更新） ----
+        self.result_buttons: Dict[str, pygame.Rect] = {}
+
+        # ---- 本局数据 ----
+        self.play_time: float = 0.0
+        self.eco: float = ECO_MAX
+        self.ink: float = INK_START
+        self.score: int = 0
+        self.brush: int = BRUSH_IMP
+        self.imps: List[InkImp] = []
+        self.motes: List[LightMote] = []
+        self.baits: List[Bait] = []
+        self.erosions: List[InkErosion] = []
+        self.barriers: List[Barrier] = []
+        self.particles: List[Particle] = []
+        self.glyphs: List[FloatingGlyph] = []
+        self.hint: Optional[Hint] = None
+        self.stroke_points: List[Tuple[float, float]] = []
+        self.stroke_brush: int = BRUSH_IMP
+        self.stroke_started: float = 0.0
+        self.mote_timer: float = MOTE_SPAWN_INTERVAL
+        self.erosion_timer: float = 0.0
+        self.erosion_started: bool = False
+        self.used_hints: set = set()
+        self.stats: Dict[str, float] = {
+            "imps": 0, "motes": 0, "barrier_len": 0.0, "baits": 0,
+        }
+        # ---- 生态图素材（记录整局留下的痕迹） ----
+        self.record_strokes: List[Tuple[List[Tuple[float, float]], int]] = []
+        self.imp_records: List[List[Tuple[float, float]]] = []
+        self.mote_points: List[Tuple[float, float]] = []
+        self.residue: List[Tuple[float, float, float]] = []
+        self.residue_timer: float = 0.0
+
+        # ---- 胜负演出 ----
+        self.outro_mode: Optional[str] = None
+        self.outro_timer: float = 0.0
+        self.result_map: Optional[pygame.Surface] = None
+        self.result_title: str = ""
+        self.result_reason: str = ""
+        self.result_message: str = ""
+
+        pygame.mouse.set_visible(False)
+
+    # ================================================================== #
+    # 生命周期
+    # ================================================================== #
+    def run(self) -> None:
+        """游戏主循环：处理输入 → 推进逻辑 → 绘制 → 交换缓冲。"""
+        while self.running:
+            dt = min(0.05, self.clock.tick(FPS) / 1000.0)
+            self._handle_events()
+            self._update(dt)
+            self._draw()
+            pygame.display.flip()
+        self.sound.stop_swish()
+        pygame.mouse.set_visible(True)
+
+    def _reset_round(self) -> None:
+        """清空上一局的所有实体与数值，准备新的一局。"""
+        self.play_time = 0.0
+        self.eco = ECO_MAX
+        self.ink = INK_START
+        self.score = 0
+        self.brush = BRUSH_IMP
+        self.imps = []
+        self.motes = []
+        self.baits = []
+        self.erosions = []
+        self.barriers = []
+        self.particles = []
+        self.glyphs = []
+        self.hint = None
+        self.stroke_points = []
+        self.mouse_down = False
+        self.mote_timer = MOTE_SPAWN_INTERVAL
+        self.erosion_timer = 0.0
+        self.erosion_started = False
+        self.used_hints = set()
+        self.stats = {"imps": 0, "motes": 0, "barrier_len": 0.0, "baits": 0}
+        self.record_strokes = []
+        self.imp_records = []
+        self.mote_points = []
+        self.residue = []
+        self.residue_timer = 0.0
+        self.outro_mode = None
+        self.outro_timer = 0.0
+        self.result_map = None
+        self.result_title = ""
+        self.result_reason = ""
+        self.result_message = ""
+
+    def _start_round(self) -> None:
+        """开始新的一局，并把开场提示与中央三粒光点摆好。"""
+        self._reset_round()
+        self.state = STATE_PLAYING
+        self._show_hint("intro", "画一笔，造一只墨灵。它自己会找光。")
+        center = pygame.math.Vector2(SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 - 20)
+        for index in range(3):
+            angle = index * math.tau / 3.0 + math.pi / 6.0
+            offset = pygame.math.Vector2(math.cos(angle), math.sin(angle)) * self.rng.uniform(46, 96)
+            self.motes.append(LightMote((center.x + offset.x, center.y + offset.y), self.rng))
+        self.sound.stop_swish()
+
+    def _goto_title(self) -> None:
+        """回到标题画面（同时清掉纸面上的残留）。"""
+        self.state = STATE_TITLE
+        self.title_age = 0.0
+        self._reset_round()
+        self.sound.stop_swish()
+
+    # ================================================================== #
+    # 输入
+    # ================================================================== #
+    def _handle_events(self) -> None:
+        """分发 pygame 事件。"""
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                self.running = False
+            elif event.type == pygame.KEYDOWN:
+                self._handle_keydown(event)
+            elif event.type == pygame.MOUSEMOTION:
+                self.cursor = (event.pos[0], event.pos[1])
+                if self.mouse_down and self.state == STATE_PLAYING:
+                    self._append_stroke_point(event.pos)
+            elif event.type == pygame.MOUSEBUTTONDOWN:
+                self.cursor = (event.pos[0], event.pos[1])
+                if event.button == 1:
+                    self._on_left_down(event.pos)
+                elif event.button == 3:
+                    self._cancel_stroke()
+            elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+                self.cursor = (event.pos[0], event.pos[1])
+                self._on_left_up(event.pos)
+
+    def _handle_keydown(self, event: pygame.event.Event) -> None:
+        """处理键盘输入。
+
+        :param event: 键盘事件
+        :type event: pygame.event.Event
+        """
+        key = event.key
+        if key == pygame.K_ESCAPE:
+            if self.state == STATE_TITLE:
+                self.running = False          # 标题页：退出程序
+            else:
+                self._goto_title()            # 对局/结算页：退回标题，不直接退出
+            return
+
+        if self.state == STATE_TITLE:
+            if key in (pygame.K_SPACE, pygame.K_RETURN):
+                self.sound.play("click", 0.6)
+                self._start_round()
+            return
+
+        if self.state == STATE_RESULT:
+            if key in (pygame.K_SPACE, pygame.K_RETURN, pygame.K_r):
+                self.sound.play("click", 0.6)
+                self._start_round()
+            elif key == pygame.K_s:
+                self._export_result_map()
+            return
+
+        # ---- 对局中 ----
+        if key in (pygame.K_1, pygame.K_2, pygame.K_3):
+            self._switch_brush(key - pygame.K_1)
+        elif key == pygame.K_r and self.outro_mode is not None:
+            # 胜负演出途中允许跳过
+            self._finish_outro()
+
+    def _on_left_down(self, pos: Tuple[int, int]) -> None:
+        """鼠标左键按下：标题开始、结算按钮、或落笔。
+
+        :param pos: 鼠标位置
+        :type pos: Tuple[int, int]
+        """
+        if self.state == STATE_TITLE:
+            self.sound.play("click", 0.6)
+            self._start_round()
+            return
+
+        if self.state == STATE_RESULT:
+            if self.result_buttons.get("restart") and self.result_buttons["restart"].collidepoint(pos):
+                self.sound.play("click", 0.6)
+                self._start_round()
+            elif self.result_buttons.get("export") and self.result_buttons["export"].collidepoint(pos):
+                self.sound.play("click", 0.6)
+                self._export_result_map()
+            return
+
+        if self.outro_mode is not None:
+            return
+
+        # 底部笔栏
+        for index, rect in enumerate(self.brush_rects):
+            if rect.collidepoint(pos):
+                self._switch_brush(index)
+                return
+
+        if not self.play_rect.collidepoint(pos):
+            return
+
+        self.mouse_down = True
+        self.stroke_points = [self._clamp_to_play(pos)]
+        self.stroke_started = self.play_time
+        self.stroke_brush = self.brush
+
+        if self.brush == BRUSH_BAIT:
+            # 诱饵笔是「点」而不是「拖」，按下即落点
+            self.mouse_down = False
+            self._place_bait(self.stroke_points[0])
+            self.stroke_points = []
+        else:
+            self.sound.start_swish()
+
+    def _on_left_up(self, pos: Tuple[int, int]) -> None:
+        """鼠标左键松开：结算这一笔。
+
+        :param pos: 鼠标位置
+        :type pos: Tuple[int, int]
+        """
+        if not self.mouse_down:
+            return
+        self._append_stroke_point(pos)
+        self.mouse_down = False
+        self.sound.stop_swish()
+        if self.stroke_brush == BRUSH_IMP:
+            self._commit_imp_stroke()
+        elif self.stroke_brush == BRUSH_BARRIER:
+            self._commit_barrier_stroke()
+        self.stroke_points = []
+
+    def _cancel_stroke(self) -> None:
+        """右键取消当前笔迹（不扣墨、不生成任何东西）。"""
+        if not self.mouse_down:
+            return
+        self.mouse_down = False
+        self.stroke_points = []
+        self.sound.stop_swish()
+
+    def _append_stroke_point(self, pos: Tuple[int, int]) -> None:
+        """把鼠标位置加入当前笔迹，并按需实时扣墨（屏障笔）。
+
+        :param pos: 鼠标位置
+        :type pos: Tuple[int, int]
+        """
+        if not self.stroke_points:
+            return
+        point = self._clamp_to_play(pos)
+        last = self.stroke_points[-1]
+        segment = math.hypot(point[0] - last[0], point[1] - last[1])
+        if segment < 2.0:
+            return
+        if self.stroke_brush == BRUSH_BARRIER:
+            cost = segment * BARRIER_COST_PER_PX
+            if self.ink <= cost:
+                # 墨用完了，笔迹就此断掉（已画的部分照样保留）
+                self.mouse_down = False
+                self.sound.stop_swish()
+                self._commit_barrier_stroke()
+                self.stroke_points = []
+                return
+            self.ink -= cost
+        self.stroke_points.append(point)
+        # 防止极端情况下点数爆炸
+        if len(self.stroke_points) > 640:
+            self.mouse_down = False
+            self._on_left_up(pos)
+
+    def _clamp_to_play(self, pos: Tuple[int, int]) -> Tuple[float, float]:
+        """把坐标限制在纸面活动区域内。
+
+        :param pos: 原始坐标
+        :type pos: Tuple[int, int]
+        :return: 限制后的坐标
+        :rtype: Tuple[float, float]
+        """
+        x = clamp(pos[0], self.play_rect.left + 4, self.play_rect.right - 4)
+        y = clamp(pos[1], self.play_rect.top + 4, self.play_rect.bottom - 4)
+        return (x, y)
+
+    def _switch_brush(self, brush: int) -> None:
+        """切换当前画笔。
+
+        :param brush: 画笔编号（0/1/2）
+        :type brush: int
+        """
+        if brush not in (BRUSH_IMP, BRUSH_BARRIER, BRUSH_BAIT):
+            return
+        if self.brush != brush:
+            self.brush = brush
+            # 切换时给一声轻响，但过于频繁的点击不重复播放
+            self.sound.play("click", 0.35)
+
+    # ================================================================== #
+    # 三支笔的落笔结算
+    # ================================================================== #
+    def _imp_cost(self, length: float) -> float:
+        """计算一条笔迹造灵所需的墨量。
+
+        :param length: 笔迹长度（像素）
+        :type length: float
+        :return: 消耗的墨量
+        :rtype: float
+        """
+        return IMP_COST_BASE + min(IMP_COST_EXTRA_MAX, length * IMP_COST_PER_PX)
+
+    def _commit_imp_stroke(self) -> None:
+        """结算生灵笔：够长、有墨、未满员时，把笔迹变成墨灵。"""
+        points = self.stroke_points
+        if len(points) < 2:
+            return
+        length = polyline_length(points)
+        if length < IMP_MIN_STROKE_LEN:
+            return
+        if len(self.imps) >= IMP_LIMIT:
+            return
+        cost = self._imp_cost(length)
+        if cost > self.ink:
+            return
+
+        duration = max(0.05, self.play_time - self.stroke_started)
+        imp = InkImp.from_stroke(points, duration, self.rng)
+        imp.pos = pygame.math.Vector2(points[-1])
+        self.ink -= cost
+        self.imps.append(imp)
+        self.stats["imps"] += 1
+        self.record_strokes.append((list(points), BRUSH_IMP))
+        imp.record = []  # type: ignore[attr-defined]  # 生态图用：墨灵走过的路径
+
+        # 诞生演出：小墨字 + 一圈淡墨粒子
+        self.glyphs.append(FloatingGlyph(imp.glyph, (imp.pos.x, imp.pos.y - imp.radius - 8.0), self.fonts))
+        for _ in range(10):
+            angle = self.rng.uniform(0.0, math.tau)
+            speed = self.rng.uniform(14.0, 46.0)
+            self.particles.append(Particle(
+                (imp.pos.x, imp.pos.y),
+                (math.cos(angle) * speed, math.sin(angle) * speed),
+                self.rng.uniform(2.0, 5.0),
+                self.rng.uniform(0.35, 0.8),
+                INK,
+            ))
+        self.sound.play("born", 0.8)
+        self._show_hint("first_imp", "它饿了，会追朱红光点。")
+
+    def _commit_barrier_stroke(self) -> None:
+        """结算屏障笔：把连续笔迹重采样成带耐久的墨线。"""
+        if len(self.stroke_points) < 2:
+            return
+        length = polyline_length(self.stroke_points)
+        if length < 8.0:
+            return
+        points = resample_polyline(self.stroke_points, 9.0)
+        if len(points) < 2:
+            return
+        barrier = Barrier(points)
+        self.barriers.append(barrier)
+        self.stats["barrier_len"] += barrier.length
+        self.record_strokes.append((list(self.stroke_points), BRUSH_BARRIER))
+
+    def _place_bait(self, pos: Tuple[float, float]) -> None:
+        """放置一颗朱砂诱饵。
+
+        :param pos: 落点坐标
+        :type pos: Tuple[float, float]
+        """
+        if self.ink < BAIT_COST:
+            return
+        if len(self.baits) >= 6:
+            return
+        self.ink -= BAIT_COST
+        self.baits.append(Bait(pos))
+        self.stats["baits"] += 1
+        self.sound.play("bait", 0.9)
+        for _ in range(5):
+            angle = self.rng.uniform(0.0, math.tau)
+            speed = self.rng.uniform(8.0, 26.0)
+            self.particles.append(Particle(
+                pos,
+                (math.cos(angle) * speed, math.sin(angle) * speed),
+                self.rng.uniform(1.2, 2.8),
+                self.rng.uniform(0.25, 0.6),
+                VERMILION,
+            ))
+
+    # ================================================================== #
+    # 提示与生成
+    # ================================================================== #
+    def _show_hint(self, key: str, text: str) -> None:
+        """显示一条只出现一次的新手提示。
+
+        :param key: 提示标识（用于去重）
+        :type key: str
+        :param text: 提示内容
+        :type text: str
+        """
+        if key in self.used_hints:
+            return
+        self.used_hints.add(key)
+        self.hint = Hint(text, self.fonts)
+
+    def _spawn_mote(self, near: Optional[Tuple[float, float]] = None) -> None:
+        """在纸面空白处生成一粒光点。
+
+        :param near: 若给出，则在该点附近生成（用于开场三粒光点）
+        :type near: Optional[Tuple[float, float]]
+        """
+        if len(self.motes) >= MOTE_LIMIT:
+            return
+        position = self._find_free_spot(near)
+        if position is None:
+            return
+        self.motes.append(LightMote(position, self.rng))
+
+    def _find_free_spot(self, near: Optional[Tuple[float, float]] = None) -> Optional[Tuple[float, float]]:
+        """在活动区域内找一个尽量远离其它实体的点。
+
+        :param near: 参考点；给出时在其周围 20..160 像素内取点
+        :type near: Optional[Tuple[float, float]]
+        :return: 坐标；找不到时返回 ``None``
+        :rtype: Optional[Tuple[float, float]]
+        """
+        rect = self.play_rect.inflate(-80, -80)
+        for _ in range(24):
+            if near is not None:
+                angle = self.rng.uniform(0.0, math.tau)
+                radius = self.rng.uniform(20.0, 160.0)
+                x = near[0] + math.cos(angle) * radius
+                y = near[1] + math.sin(angle) * radius
+                if not rect.collidepoint(x, y):
+                    continue
+            else:
+                x = self.rng.uniform(rect.left, rect.right)
+                y = self.rng.uniform(rect.top, rect.bottom)
+            candidate = pygame.math.Vector2(x, y)
+            if any(candidate.distance_to(m.pos) < 80.0 for m in self.motes):
+                continue
+            if any(candidate.distance_to(b.pos) < 70.0 for b in self.baits):
+                continue
+            if any(candidate.distance_to(i.pos) < 90.0 for i in self.imps):
+                continue
+            return (x, y)
+        return None
+
+    def _spawn_erosion(self) -> None:
+        """在纸边生成一团墨蚀。"""
+        if len(self.erosions) >= EROSION_LIMIT:
+            return
+        side = self.rng.randrange(4)
+        margin = 30
+        if side == 0:      # 上
+            pos = (self.rng.uniform(80, SCREEN_WIDTH - 80), self.play_rect.top - margin)
+        elif side == 1:    # 下
+            pos = (self.rng.uniform(80, SCREEN_WIDTH - 80), self.play_rect.bottom + margin)
+        elif side == 2:    # 左
+            pos = (self.play_rect.left - margin, self.rng.uniform(120, SCREEN_HEIGHT - 200))
+        else:              # 右
+            pos = (self.play_rect.right + margin, self.rng.uniform(120, SCREEN_HEIGHT - 200))
+        erosion = InkErosion(pos, self.rng.uniform(28.0, 46.0), self.rng)
+        self.erosions.append(erosion)
+        self.sound.play("erosion", 0.7)
+        self._show_hint("first_erosion", "画线挡住墨蚀。")
+
+    # ================================================================== #
+    # 每帧推进
+    # ================================================================== #
+    def _update(self, dt: float) -> None:
+        """按当前状态推进逻辑。
+
+        :param dt: 帧间隔（秒）
+        :type dt: float
+        """
+        if self.state == STATE_PLAYING:
+            self._update_playing(dt)
+        else:
+            self.title_age += dt
+
+    def _update_playing(self, dt: float) -> None:
+        """对局中的一帧：资源恢复、节奏生成、实体更新、胜负判定。
+
+        :param dt: 帧间隔（秒）
+        :type dt: float
+        """
+        self.play_time += dt
+        # ---- 墨池自然恢复 ----
+        self.ink = min(INK_MAX, self.ink + INK_REGEN * dt)
+        # ---- 生态值随时间缓慢流失 ----
+        self.eco = max(0.0, self.eco - ECO_DECAY * dt)
+
+        # ---- 胜负演出期间只更新演出 ----
+        if self.outro_mode is not None:
+            self.outro_timer -= dt
+            self._update_outro(dt)
+            if self.outro_timer <= 0.0:
+                self._finish_outro()
+            return
+
+        # ---- 光点补充 ----
+        self.mote_timer -= dt
+        if self.mote_timer <= 0.0:
+            self._spawn_mote()
+            self.mote_timer = MOTE_SPAWN_INTERVAL + self.rng.uniform(-0.3, 0.3)
+
+        # ---- 墨蚀登场与后续增援 ----
+        if not self.erosion_started:
+            if self.play_time >= EROSION_START_TIME:
+                self.erosion_started = True
+                for _ in range(EROSION_INITIAL):
+                    self._spawn_erosion()
+                self.erosion_timer = EROSION_SPAWN_INTERVAL
+        else:
+            self.erosion_timer -= dt
+            if self.erosion_timer <= 0.0 and len(self.erosions) < EROSION_LIMIT:
+                self._spawn_erosion()
+                interval = EROSION_SPAWN_INTERVAL
+                if self.play_time >= 120.0:      # 压力高潮：增援更快
+                    interval *= 0.65
+                self.erosion_timer = interval
+
+        # ---- 30 秒之后的第二句提示 ----
+        if self.play_time >= 42.0:
+            self._show_hint("bait_tip", "朱砂点可以引开墨灵。")
+
+        # ---- 实体更新 ----
+        for mote in self.motes:
+            mote.update(dt)
+        for bait in self.baits:
+            bait.update(dt)
+        for erosion in self.erosions:
+            erosion.update(dt, self.play_rect)
+        for barrier in self.barriers:
+            barrier.update(dt)
+
+        for imp in list(self.imps):
+            imp.update(dt, self.motes, self.baits, self.erosions, self.play_rect)
+            self._push_imp_from_barriers(imp)
+            self._sample_imp_path(imp)
+
+        self._update_effects(dt)
+        self._resolve_interactions(dt)
+        self._cleanup()
+        self._record_residue(dt)
+
+        # ---- 胜负判定 ----
+        if self.eco <= 0.0:
+            self._begin_outro("lose", "生态值归零")
+        elif self.score >= WIN_SCORE:
+            self._begin_outro("win", f"得分达到 {WIN_SCORE}")
+        elif self.play_time >= ROUND_TIME:
+            self._begin_outro("win", "存活满 180 秒")
+
+    def _update_outro(self, dt: float) -> None:
+        """胜负定格演出：胜利时墨蚀退潮、墨灵归于纸心；失败时墨灵化墨。
+
+        :param dt: 帧间隔（秒）
+        :type dt: float
+        """
+        self._update_effects(dt)
+        for erosion in self.erosions:
+            erosion.update(dt, self.play_rect)
+        center = pygame.math.Vector2(SCREEN_WIDTH / 2.0, SCREEN_HEIGHT / 2.0 - 20.0)
+        for imp in self.imps:
+            if imp.fading is not None:
+                imp.fading -= dt
+                imp.pos += imp.vel * dt * 0.2
+                if imp.fading <= 0.0:
+                    imp.dead = True
+                continue
+            direction = center - imp.pos
+            if direction.length_squared() > 4.0:
+                imp.pos += direction.normalize() * min(42.0 * dt, direction.length())
+                imp.vel *= 0.9
+        self._cleanup()
+
+    def _update_effects(self, dt: float) -> None:
+        """推进粒子、浮字与提示。
+
+        :param dt: 帧间隔（秒）
+        :type dt: float
+        """
+        for particle in self.particles:
+            particle.update(dt)
+        self.particles = [p for p in self.particles if p.alive]
+        for glyph in self.glyphs:
+            glyph.update(dt)
+        self.glyphs = [g for g in self.glyphs if g.alive]
+        if self.hint is not None:
+            self.hint.update(dt)
+            if not self.hint.alive:
+                self.hint = None
+
+    # ================================================================== #
+    # 交互结算
+    # ================================================================== #
+    def _push_imp_from_barriers(self, imp: InkImp) -> None:
+        """让屏障轻轻推开墨灵（墨灵可以被困住，但不会被卡死）。
+
+        :param imp: 墨灵
+        :type imp: InkImp
+        """
+        for barrier in self.barriers:
+            push = barrier.push_out(imp.pos, imp.radius)
+            if push is not None:
+                imp.pos += push
+                imp.vel *= 0.86
+
+    def _sample_imp_path(self, imp: InkImp) -> None:
+        """按距离采样墨灵路径，供结算时的生态图使用。
+
+        :param imp: 墨灵
+        :type imp: InkImp
+        """
+        record: Optional[List[Tuple[float, float]]] = getattr(imp, "record", None)
+        if record is None:
+            return
+        if not record or math.hypot(imp.pos.x - record[-1][0], imp.pos.y - record[-1][1]) > 16.0:
+            record.append((imp.pos.x, imp.pos.y))
+
+    def _resolve_interactions(self, dt: float) -> None:
+        """处理「进食 / 屏障磨损 / 墨蚀吞灵」三类交互。
+
+        :param dt: 帧间隔（秒）
+        :type dt: float
+        """
+        # ---- 1. 墨灵吃到光点：得分、生态回复 ----
+        for imp in self.imps:
+            if imp.ate_this_frame and imp.last_eaten_pos is not None:
+                self.score += MOTE_SCORE
+                self.eco = min(ECO_MAX, self.eco + MOTE_ECO)
+                self.stats["motes"] += 1
+                self.mote_points.append(imp.last_eaten_pos)
+                self._spawn_eat_particles(imp.last_eaten_pos)
+                self.sound.play("eat", 0.55)
+                imp.ate_this_frame = False
+                imp.last_eaten_pos = None
+
+        # ---- 2. 墨蚀啃屏障 ----
+        for erosion in self.erosions:
+            if erosion.retreating or not erosion.alive:
+                continue
+            for barrier in self.barriers:
+                if self._barrier_touching(erosion, barrier):
+                    self._show_hint("first_wear", "屏障会磨损，墨池会恢复。")
+                for point in barrier.damage(erosion, dt):
+                    self._spawn_crumbs(point, 9)
+                    self.sound.play("crack", 0.4)
+
+        # ---- 3. 墨蚀吞墨灵 ----
+        for erosion in self.erosions:
+            if erosion.retreating or not erosion.alive:
+                continue
+            for imp in list(self.imps):
+                if imp.fading is not None or imp.dead:
+                    continue
+                if imp.pos.distance_to(erosion.pos) < erosion.radius * 0.86 + imp.radius * 0.3:
+                    # 被吞：先进入 0.22 秒的紫黑包裹，爆墨动画等移除时再放
+                    imp.consume()
+                    self.eco = max(0.0, self.eco - EROSION_ECO_PENALTY)
+                    self.sound.play("erosion", 0.5)
+
+    def _barrier_touching(self, erosion: InkErosion, barrier: Barrier) -> bool:
+        """判断墨蚀是否正在啃咬屏障。
+
+        :param erosion: 墨蚀
+        :type erosion: InkErosion
+        :param barrier: 屏障
+        :type barrier: Barrier
+        :return: 是否接触
+        :rtype: bool
+        """
+        for index, point in enumerate(barrier.points):
+            if barrier.hp[index] <= 0.0:
+                continue
+            if math.hypot(point[0] - erosion.pos.x, point[1] - erosion.pos.y) < erosion.radius + 8.0:
+                return True
+        return False
+
+    def _cleanup(self) -> None:
+        """移除本帧死亡的实体，并为它们的死亡补上演出与记录。"""
+        self.motes = [mote for mote in self.motes if mote.alive]
+        self.baits = [bait for bait in self.baits if bait.alive]
+        self.erosions = [erosion for erosion in self.erosions if erosion.alive]
+
+        for barrier in list(self.barriers):
+            if not barrier.solid:
+                self.barriers.remove(barrier)
+                for point in barrier.points[::3]:
+                    self._spawn_crumbs(point, 3)
+
+        for imp in list(self.imps):
+            if imp.expired_this_frame and imp.fading is not None:
+                self._spawn_dissolve(imp.pos)
+                imp.expired_this_frame = False
+            if not imp.alive:
+                if imp.eaten:  # 紫黑包裹结束，这时才炸成墨点
+                    self._spawn_erosion_burst(imp.pos)
+                record: Optional[List[Tuple[float, float]]] = getattr(imp, "record", None)
+                if record:
+                    self.imp_records.append(list(record))
+                self.imps.remove(imp)
+
+    def _record_residue(self, dt: float) -> None:
+        """每隔一小段把墨蚀的位置记进「侵蚀痕迹」，供生态图使用。
+
+        :param dt: 帧间隔（秒）
+        :type dt: float
+        """
+        self.residue_timer -= dt
+        if self.residue_timer > 0.0:
+            return
+        self.residue_timer = 0.45
+        for erosion in self.erosions:
+            if not erosion.alive or len(self.residue) >= 200:
+                continue
+            self.residue.append((erosion.pos.x, erosion.pos.y, erosion.radius * 0.7))
+
+    # ================================================================== #
+    # 粒子演出
+    # ================================================================== #
+    def _spawn_eat_particles(self, pos: Tuple[float, float]) -> None:
+        """吃到光点时的朱红粒子。
+
+        :param pos: 粒子中心
+        :type pos: Tuple[float, float]
+        """
+        for _ in range(9):
+            angle = self.rng.uniform(0.0, math.tau)
+            speed = self.rng.uniform(24.0, 82.0)
+            self.particles.append(Particle(
+                pos,
+                (math.cos(angle) * speed, math.sin(angle) * speed),
+                self.rng.uniform(1.4, 3.4),
+                self.rng.uniform(0.3, 0.65),
+                VERMILION,
+            ))
+
+    def _spawn_crumbs(self, pos: Tuple[float, float], count: int) -> None:
+        """屏障断裂处的墨屑。
+
+        :param pos: 断裂点
+        :type pos: Tuple[float, float]
+        :param count: 粒子数量
+        :type count: int
+        """
+        for _ in range(count):
+            angle = self.rng.uniform(0.0, math.tau)
+            speed = self.rng.uniform(8.0, 40.0)
+            self.particles.append(Particle(
+                pos,
+                (math.cos(angle) * speed, math.sin(angle) * speed + 10.0),
+                self.rng.uniform(1.0, 3.0),
+                self.rng.uniform(0.3, 0.7),
+                blend(INK, PAPER, 0.25),
+            ))
+
+    def _spawn_erosion_burst(self, pos: pygame.math.Vector2) -> None:
+        """墨灵被吞时，紫黑墨点从中心炸开。
+
+        :param pos: 爆墨中心
+        :type pos: pygame.math.Vector2
+        """
+        for _ in range(18):
+            angle = self.rng.uniform(0.0, math.tau)
+            speed = self.rng.uniform(30.0, 120.0)
+            self.particles.append(Particle(
+                (pos.x, pos.y),
+                (math.cos(angle) * speed, math.sin(angle) * speed),
+                self.rng.uniform(2.0, 6.0),
+                self.rng.uniform(0.4, 0.9),
+                EROSION_COLOR,
+                drag=1.6,
+            ))
+
+    def _spawn_dissolve(self, pos: pygame.math.Vector2) -> None:
+        """墨灵寿终正寝时化成的一团淡墨。
+
+        :param pos: 消散位置
+        :type pos: pygame.math.Vector2
+        """
+        for _ in range(14):
+            angle = self.rng.uniform(0.0, math.tau)
+            speed = self.rng.uniform(4.0, 26.0)
+            self.particles.append(Particle(
+                (pos.x + math.cos(angle) * 6.0, pos.y + math.sin(angle) * 6.0),
+                (math.cos(angle) * speed, math.sin(angle) * speed - 6.0),
+                self.rng.uniform(2.5, 6.5),
+                self.rng.uniform(1.2, 2.0),
+                blend(INK, PAPER, 0.35),
+                drag=1.2,
+            ))
+
+    # ================================================================== #
+    # 胜负
+    # ================================================================== #
+    def _begin_outro(self, mode: str, reason: str) -> None:
+        """进入胜负定格演出。
+
+        :param mode: ``"win"`` 或 ``"lose"``
+        :type mode: str
+        :param reason: 获胜/失败原因
+        :type reason: str
+        """
+        if self.outro_mode is not None:
+            return
+        self.outro_mode = mode
+        self.outro_timer = 1.8 if mode == "win" else 1.2
+        self.result_reason = reason
+        self.mouse_down = False
+        self.stroke_points = []
+        self.sound.stop_swish()
+        if mode == "win":
+            for erosion in self.erosions:
+                erosion.retreating = True
+            self.sound.play("win", 0.85)
+        else:
+            self.sound.play("lose", 0.85)
+            for imp in self.imps:
+                imp.begin_fade()
+
+    def _finish_outro(self) -> None:
+        """结束演出，切到结算页并生成生态图。"""
+        mode = self.outro_mode
+        if mode is None:
+            return
+        self.outro_mode = None
+        self._build_result(mode)
+        self.title_age = 0.0
+        self.state = STATE_RESULT
+
+    def _build_result(self, mode: str) -> None:
+        """生成结算页所需的题字与生态图。
+
+        :param mode: ``"win"`` 或 ``"lose"``
+        :type mode: str
+        """
+        if mode == "win":
+            self.result_title = self.rng.choice(("墨生万物", "一笔成灵", "纸上有灵"))
+        else:
+            self.result_title = self.rng.choice(("墨尽", "未尽", "余一滴"))
+        self.result_map = self._render_result_map()
+        self.result_message = ""
+
+    def _render_result_map(self) -> pygame.Surface:
+        """把本局留下的笔迹、墨灵路径、墨蚀痕迹与光点画成一张水墨生态图。
+
+        :return: 生态图（paper 底色的 Surface）
+        :rtype: pygame.Surface
+        """
+        width, height = 720, 400
+        canvas = pygame.Surface((width, height)).convert()
+        canvas.fill(PAPER)
+        inner = canvas.get_rect().inflate(-18, -18)
+        pygame.draw.rect(canvas, blend(PAPER, INK, 0.25), inner, 1)
+
+        scale_x = inner.width / SCREEN_WIDTH
+        scale_y = inner.height / SCREEN_HEIGHT
+
+        def to_map(point: Sequence[float]) -> Tuple[int, int]:
+            return (int(inner.x + point[0] * scale_x), int(inner.y + point[1] * scale_y))
+
+        # ---- 墨蚀留下的侵蚀痕迹 ----
+        for x, y, radius in self.residue:
+            pygame.draw.circle(canvas, blend(PAPER, EROSION_COLOR, 0.10), to_map((x, y)),
+                               max(2, int(radius * scale_x)))
+        # ---- 玩家的笔迹 ----
+        for points, brush in self.record_strokes:
+            if len(points) < 2:
+                continue
+            color = blend(PAPER, INK, 0.55 if brush == BRUSH_BARRIER else 0.35)
+            width_line = 2 if brush == BRUSH_BARRIER else 1
+            sampled = [to_map(p) for p in points[::3]]
+            if len(sampled) < 2:  # 短笔迹抽样后可能只剩一个点，补上首尾
+                sampled = [to_map(points[0]), to_map(points[-1])]
+            pygame.draw.lines(canvas, color, False, sampled, width_line)
+        # ---- 墨灵走过的路径 ----
+        for path in self.imp_records:
+            if len(path) < 2:
+                continue
+            sampled = [to_map(p) for p in path[::2]]
+            if len(sampled) < 2:  # 同上，避免 draw.lines 只收到一个点而报错
+                sampled = [to_map(path[0]), to_map(path[-1])]
+            pygame.draw.lines(canvas, blend(PAPER, INK, 0.22), False, sampled, 1)
+        # ---- 光点被吃掉的位置 ----
+        for point in self.mote_points:
+            pygame.draw.circle(canvas, blend(PAPER, VERMILION, 0.75), to_map(point), 2)
+        # ---- 右下角印章 ----
+        if self.art.seal is not None:
+            stamp = pygame.transform.smoothscale(self.art.seal, (64, 64))
+            canvas.blit(stamp, (inner.right - 80, inner.bottom - 80))
+        return canvas
+
+    def _export_result_map(self) -> None:
+        """把生态图保存到 ``exports/`` 目录，并把结果显示为一行提示。
+
+        不弹窗、不打断对局，失败时也只写一行提示。
+        """
+        if self.result_map is None:
+            return
+        try:
+            EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+            name = f"inkelf-{time.strftime('%Y%m%d-%H%M%S')}.png"
+            pygame.image.save(self.result_map, str(EXPORT_DIR / name))
+            self.result_message = f"已保存到 exports/{name}"
+        except Exception as exc:  # pragma: no cover - 取决于运行环境权限
+            self.result_message = f"导出失败：{exc}"
+
+    # ================================================================== #
+    # 绘制：总入口
+    # ================================================================== #
+    def _draw(self) -> None:
+        """按当前状态绘制整帧。"""
+        if self.art.paper is not None:
+            self.screen.blit(self.art.paper, (0, 0))
+        else:  # pragma: no cover - 兜底
+            self.screen.fill(PAPER)
+
+        if self.state == STATE_TITLE:
+            self._draw_title()
+        elif self.state == STATE_RESULT:
+            self._draw_result()
+        else:
+            self._draw_world()
+            self._draw_hud()
+        self._draw_cursor()
+
+    # ------------------------------------------------------------------ #
+    # 绘制：对局
+    # ------------------------------------------------------------------ #
+    def _draw_world(self) -> None:
+        """画纸面上的所有实体。"""
+        # ---- 墨蚀留下的淡淡侵蚀痕迹 ----
+        residue_color = blend(PAPER, EROSION_COLOR, 0.08)
+        for x, y, radius in self.residue:
+            pygame.draw.circle(self.screen, residue_color, (int(x), int(y)), max(1, int(radius)))
+
+        # ---- 实体层 ----
+        for erosion in self.erosions:
+            erosion.draw(self.screen, self.art)
+        for barrier in self.barriers:
+            barrier.draw(self.screen)
+        for bait in self.baits:
+            bait.draw(self.screen)
+        for mote in self.motes:
+            mote.draw(self.screen, self.art)
+        for imp in self.imps:
+            imp.draw(self.screen, self.art)
+        for particle in self.particles:
+            particle.draw(self.screen, self.art)
+        for glyph in self.glyphs:
+            glyph.draw(self.screen)
+
+        # ---- 正在画的笔迹 ----
+        self._draw_stroke_preview()
+
+        # ---- 新手提示 ----
+        if self.hint is not None:
+            self.hint.draw(self.screen)
+
+        # ---- 胜负定格：胜利时纸面变亮，失败时墨色漫上来 ----
+        self._draw_outro_wash()
+
+    def _draw_outro_wash(self) -> None:
+        """胜负演出时盖在纸面上的一层极淡色雾：胜利偏纸白，失败偏墨蚀色。"""
+        if self.outro_mode is None:
+            return
+        if self._wash is None:
+            self._wash = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
+        if self.outro_mode == "win":
+            progress = clamp(1.0 - self.outro_timer / 1.8, 0.0, 1.0)
+            self._wash.fill((*PAPER, int(70 * progress)))
+        else:
+            progress = clamp(1.0 - self.outro_timer / 1.2, 0.0, 1.0)
+            self._wash.fill((*EROSION_COLOR, int(46 * progress)))
+        self.screen.blit(self._wash, (0, 0))
+
+    def _draw_stroke_preview(self) -> None:
+        """画出鼠标正在拖出的那一笔（墨不够时整笔变朱红）。"""
+        if not self.mouse_down or len(self.stroke_points) < 2:
+            return
+        points = [(int(p[0]), int(p[1])) for p in self.stroke_points]
+        if self.stroke_brush == BRUSH_IMP:
+            cost = self._imp_cost(polyline_length(self.stroke_points))
+            can_afford = cost <= self.ink and len(self.imps) < IMP_LIMIT
+            color = INK if can_afford else VERMILION
+            width = 4
+        else:
+            color = INK
+            width = 6
+        pygame.draw.lines(self.screen, color, False, points, width)
+        self.art.draw_blob(self.screen, points[-1], 7.0, color, alpha=190)
+
+    def _draw_hud(self) -> None:
+        """顶部数值区、底部笔栏与角落的小字。"""
+        # ---- 生态条（左） ----
+        eco_rect = pygame.Rect(56, 62, 300, 7)
+        pygame.draw.rect(self.screen, blend(PAPER, INK, 0.20), eco_rect, 1)
+        ratio = clamp(self.eco / ECO_MAX, 0.0, 1.0)
+        eco_color = VERMILION if self.eco < 30.0 else INK
+        pygame.draw.rect(self.screen, eco_color,
+                         pygame.Rect(eco_rect.x + 1, eco_rect.y + 1,
+                                     int((eco_rect.width - 2) * ratio), eco_rect.height - 2))
+        self.fonts.draw(self.screen, "生态", (56, 38), 14, blend(PAPER, INK, 0.7))
+        self.fonts.draw(self.screen, f"{int(round(self.eco))}", (356, 38), 14,
+                        blend(PAPER, eco_color, 0.9), anchor="topright")
+        # 生态危险刻度（30）
+        tick_x = eco_rect.x + int(eco_rect.width * 0.30)
+        pygame.draw.line(self.screen, blend(PAPER, INK, 0.35),
+                         (tick_x, eco_rect.y - 3), (tick_x, eco_rect.bottom + 3), 1)
+
+        # ---- 墨池（右） ----
+        ink_rect = pygame.Rect(SCREEN_WIDTH - 56 - 300, 62, 300, 7)
+        pygame.draw.rect(self.screen, blend(PAPER, INK, 0.20), ink_rect, 1)
+        ink_ratio = clamp(self.ink / INK_MAX, 0.0, 1.0)
+        pygame.draw.rect(self.screen, INK,
+                         pygame.Rect(ink_rect.x + 1, ink_rect.y + 1,
+                                     int((ink_rect.width - 2) * ink_ratio), ink_rect.height - 2))
+        self.fonts.draw(self.screen, "墨池", (SCREEN_WIDTH - 56, 38), 14,
+                        blend(PAPER, INK, 0.7), anchor="topright")
+        self.fonts.draw(self.screen, f"{int(round(self.ink))}", (SCREEN_WIDTH - 366, 38), 14,
+                        blend(PAPER, INK, 0.5))
+
+        # ---- 中央时间与得分 ----
+        remaining = max(0.0, ROUND_TIME - self.play_time)
+        self.fonts.draw(self.screen, self._format_clock(remaining),
+                        (SCREEN_WIDTH / 2, 40), 30, INK, anchor="midtop")
+        self.fonts.draw(self.screen, f"得分 {self.score} / {WIN_SCORE}",
+                        (SCREEN_WIDTH / 2, 78), 14, blend(PAPER, INK, 0.65), anchor="midtop")
+
+        # ---- 底部笔栏 ----
+        self._draw_brush_bar()
+
+        # ---- 右上角的小统计 ----
+        self.fonts.draw(self.screen,
+                        f"墨灵 {len(self.imps)}/{IMP_LIMIT} · 墨蚀 {len(self.erosions)}",
+                        (SCREEN_WIDTH - 56, SCREEN_HEIGHT - 108), 12,
+                        blend(PAPER, INK, 0.45), anchor="topright")
+        # ---- 右下角极淡的版本号（印章式） ----
+        self.fonts.draw(self.screen, f"墨生 v{VERSION}", (SCREEN_WIDTH - 28, SCREEN_HEIGHT - 22),
+                        12, blend(PAPER, INK, 0.22), anchor="bottomright")
+
+    def _draw_brush_bar(self) -> None:
+        """左下角的三支笔图标。"""
+        sub_titles = ("画线成灵", "画线挡墨", "点击引灵")
+        for index, rect in enumerate(self.brush_rects):
+            available = self._brush_available(index)
+            active = self.brush == index
+            color = INK if available else blend(PAPER, INK, 0.32)
+            if active:
+                pygame.draw.line(self.screen, INK,
+                                 (rect.x + 8, rect.bottom - 3), (rect.right - 8, rect.bottom - 3), 2)
+            pygame.draw.circle(self.screen, color, (rect.x + 16, rect.y + 26), 11, 1)
+            self.fonts.draw(self.screen, BRUSH_KEYS[index], (rect.x + 16, rect.y + 26), 13,
+                            color, anchor="center")
+            self.fonts.draw(self.screen, BRUSH_NAMES[index], (rect.x + 34, rect.y + 18), 17,
+                            color, anchor="midleft")
+            self.fonts.draw(self.screen, sub_titles[index], (rect.x + 34, rect.y + 38), 11,
+                            blend(PAPER, color, 0.7), anchor="midleft")
+
+    def _brush_available(self, brush: int) -> bool:
+        """判断当前墨量/数量下这支笔是否还能用（用于图标变暗）。
+
+        :param brush: 画笔编号
+        :type brush: int
+        :return: 是否可用
+        :rtype: bool
+        """
+        if brush == BRUSH_IMP:
+            return len(self.imps) < IMP_LIMIT and self.ink >= IMP_COST_BASE
+        if brush == BRUSH_BARRIER:
+            return self.ink > 1.0
+        return self.ink >= BAIT_COST
+
+    # ------------------------------------------------------------------ #
+    # 绘制：标题
+    # ------------------------------------------------------------------ #
+    def _draw_title(self) -> None:
+        """标题画面：大字、题句与一句开始提示。"""
+        center_x = SCREEN_WIDTH / 2
+
+        # ---- 右侧一团慢慢呼吸的墨，算是「墨灵」的预告 ----
+        phase = self.title_age * 0.9
+        base_x = center_x + 330
+        base_y = SCREEN_HEIGHT / 2 - 40
+        for index in range(5):
+            angle = phase + index * 0.9
+            x = base_x + math.cos(angle) * (14 + index * 5)
+            y = base_y + math.sin(angle * 1.3) * (10 + index * 6)
+            self.art.draw_blob(self.screen, (x, y), 26 - index * 3, INK,
+                               alpha=40 + index * 12, irregular=0.2)
+        self.art.draw_blob(self.screen, (base_x + 74, base_y - 34), 26.0, VERMILION,
+                           alpha=24, irregular=0.0)
+
+        # ---- 标题 ----
+        self.fonts.draw(self.screen, "墨 生", (center_x, SCREEN_HEIGHT / 2 - 96), 104,
+                        INK, anchor="center", bold=True)
+        self.fonts.draw(self.screen, "InkElf", (center_x, SCREEN_HEIGHT / 2 + 4), 20,
+                        blend(PAPER, INK, 0.55), anchor="center")
+        self.fonts.draw(self.screen, "画一笔，造一只墨灵。", (center_x, SCREEN_HEIGHT / 2 + 56), 24,
+                        blend(PAPER, INK, 0.85), anchor="center")
+
+        # ---- 开始提示（轻微呼吸） ----
+        pulse = 0.55 + 0.45 * math.sin(self.title_age * 2.2)
+        self.fonts.draw(self.screen, "点击任意位置开始", (center_x, SCREEN_HEIGHT / 2 + 118), 16,
+                        INK, anchor="center", alpha=int(90 + 120 * pulse))
+        self.fonts.draw(self.screen,
+                        "1 / 2 / 3 切换画笔    ·    右键取消这一笔    ·    ESC 退出",
+                        (center_x, SCREEN_HEIGHT - 74), 13,
+                        blend(PAPER, INK, 0.45), anchor="center")
+        self.fonts.draw(self.screen, f"墨生 v{VERSION}", (SCREEN_WIDTH - 28, SCREEN_HEIGHT - 22), 12,
+                        blend(PAPER, INK, 0.22), anchor="bottomright")
+
+    # ------------------------------------------------------------------ #
+    # 绘制：结算
+    # ------------------------------------------------------------------ #
+    def _draw_result(self) -> None:
+        """结算页：题字、数据、生态图与两个按钮。"""
+        self.result_buttons = {}
+
+        # ---- 左侧题字与数据 ----
+        self.fonts.draw(self.screen, self.result_title, (94, 72), 54, INK, bold=True)
+        self.fonts.draw(self.screen, self.result_reason, (96, 146), 15,
+                        blend(PAPER, VERMILION, 0.85))
+        pygame.draw.line(self.screen, blend(PAPER, INK, 0.30), (96, 178), (286, 178), 1)
+
+        stats = [
+            ("得分", f"{self.score} / {WIN_SCORE}"),
+            ("存活", self._format_clock(min(self.play_time, ROUND_TIME))),
+            ("造灵", f"{int(self.stats['imps'])} 只"),
+            ("光点", f"{int(self.stats['motes'])} 粒"),
+            ("屏障", f"{int(self.stats['barrier_len'])} px"),
+            ("诱饵", f"{int(self.stats['baits'])} 颗"),
+        ]
+        for index, (label, value) in enumerate(stats):
+            y = 202 + index * 30
+            self.fonts.draw(self.screen, label, (96, y), 14, blend(PAPER, INK, 0.55))
+            self.fonts.draw(self.screen, value, (156, y), 15, INK)
+
+        # ---- 中央生态图 ----
+        if self.result_map is not None:
+            self.screen.blit(self.result_map, (330, 150))
+            pygame.draw.rect(self.screen, blend(PAPER, INK, 0.25),
+                             pygame.Rect(330, 150, 720, 400), 1)
+            self.fonts.draw(self.screen, "本局生态图", (330, 122), 13,
+                            blend(PAPER, INK, 0.5))
+
+        # ---- 按钮 ----
+        restart_rect = pygame.Rect(SCREEN_WIDTH // 2 - 230, 596, 210, 46)
+        export_rect = pygame.Rect(SCREEN_WIDTH // 2 + 20, 596, 210, 46)
+        self.result_buttons["restart"] = restart_rect
+        self.result_buttons["export"] = export_rect
+        self._draw_button(restart_rect, "再开一局（空格）")
+        self._draw_button(export_rect, "下载分享图（S）")
+
+        if self.result_message:
+            self.fonts.draw(self.screen, self.result_message,
+                            (SCREEN_WIDTH / 2, 662), 14, VERMILION, anchor="midtop")
+
+    def _draw_button(self, rect: pygame.Rect, label: str) -> None:
+        """画一个细线水墨按钮（悬停时反白）。
+
+        :param rect: 按钮矩形
+        :type rect: pygame.Rect
+        :param label: 按钮文字
+        :type label: str
+        """
+        hovered = rect.collidepoint(self.cursor)
+        if hovered:
+            pygame.draw.rect(self.screen, blend(PAPER, INK, 0.88), rect, border_radius=2)
+            text_color = PAPER
+        else:
+            pygame.draw.rect(self.screen, blend(PAPER, INK, 0.45), rect, 1, border_radius=2)
+            text_color = INK
+        self.fonts.draw(self.screen, label, rect.center, 16, text_color, anchor="center")
+
+    # ------------------------------------------------------------------ #
+    # 绘制：光标与格式
+    # ------------------------------------------------------------------ #
+    def _draw_cursor(self) -> None:
+        """画一个与画笔对应的小光标（系统光标已隐藏）。"""
+        x, y = int(self.cursor[0]), int(self.cursor[1])
+        ring = blend(PAPER, INK, 0.55)
+        if self.state == STATE_PLAYING and self.brush == BRUSH_BAIT:
+            size = 6
+            pygame.draw.polygon(self.screen, INK,
+                                [(x, y - size), (x + size, y), (x, y + size), (x - size, y)])
+            pygame.draw.polygon(self.screen, ring,
+                                [(x, y - size - 4), (x + size + 4, y), (x, y + size + 4),
+                                 (x - size - 4, y)], 1)
+        else:
+            pygame.draw.circle(self.screen, ring, (x, y), 7, 1)
+            pygame.draw.circle(self.screen, INK, (x, y), 2)
+
+    @staticmethod
+    def _format_clock(seconds: float) -> str:
+        """把秒数格式化成 ``mm:ss``。
+
+        :param seconds: 秒数
+        :type seconds: float
+        :return: 形如 ``02:35`` 的字符串
+        :rtype: str
+        """
+        total = int(max(0.0, seconds))
+        return f"{total // 60:02d}:{total % 60:02d}"

@@ -1,0 +1,98 @@
+"""InkElf · 墨生 —— 程序入口。
+
+本文件只做三件事：
+
+1. 检查 ``pygame`` 是否安装，缺少依赖时给出友好提示；
+2. 解析命令行参数（``--mute`` / ``--seed`` / ``--dump-assets``）；
+3. 初始化窗口，把这一局游戏交给 :class:`inkelf.game.Game` 去跑。
+
+游戏的其余部分都在同目录的 ``inkelf/`` 包里：
+
+* :mod:`inkelf.config`   —— 常量与调参
+* :mod:`inkelf.utils`    —— 纯数学 / 几何工具
+* :mod:`inkelf.fonts`    —— 中文字体
+* :mod:`inkelf.art`      —— 程序化美术
+* :mod:`inkelf.sound`    —— 合成音效
+* :mod:`inkelf.entities` —— 游戏实体
+* :mod:`inkelf.game`     —— 游戏主体
+
+运行方式（在项目根目录 InkElf/ 下）::
+
+    python src/main.py                 # 正常开始游戏
+    python src/main.py --mute          # 静音运行
+    python src/main.py --seed 42       # 固定随机种子，便于复现
+    python src/main.py --dump-assets   # 把程序化资源导出到 assets/ 后退出
+
+依赖：``pygame``（LGPL 2.1，许可证全文见项目根目录 LICENSE-PYGAME.txt）。
+代码许可见根目录 LICENSE（Apache License 2.0）；
+assets/ 下的程序化产物以 CC BY 4.0 发布，见 assets/LICENSE-ASSETS.md。
+"""
+
+from __future__ import annotations
+
+import argparse
+import random
+import sys
+from typing import Optional, Sequence
+
+try:  # pragma: no cover - 仅在缺少依赖时触发
+    import pygame
+except ImportError:  # pragma: no cover
+    print(
+        "[InkElf] 未找到 pygame。请先安装依赖：\n"
+        "    python -m pip install pygame\n"
+        "安装说明见 README.md。",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+# 先确认 pygame 可用，再导入游戏包；这样缺依赖时不会抛一堆模块导入错误。
+from inkelf.art import ArtFactory
+from inkelf.config import ART_DIR, AUDIO_DIR, CAPTION, SCREEN_HEIGHT, SCREEN_WIDTH
+from inkelf.fonts import FontBook
+from inkelf.game import Game
+from inkelf.sound import SoundBank
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """命令行入口。
+
+    :param argv: 参数列表（默认取 ``sys.argv[1:]``）
+    :type argv: Optional[Sequence[str]]
+    :return: 进程退出码
+    :rtype: int
+    """
+    parser = argparse.ArgumentParser(
+        description="InkElf · 墨生 —— 一支笔，画出一只活着的墨灵。",
+    )
+    parser.add_argument("--mute", action="store_true", help="静音运行")
+    parser.add_argument("--seed", type=int, default=None, help="固定随机种子，便于复现")
+    parser.add_argument("--dump-assets", action="store_true",
+                        help="把程序化生成的贴图与音效导出到 assets/ 后退出")
+    args = parser.parse_args(argv)
+
+    pygame.init()
+    try:
+        pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+        pygame.display.set_caption(CAPTION)
+        if args.dump_assets:
+            fonts = FontBook()
+            seed = args.seed if args.seed is not None else 20240101
+            art = ArtFactory(random.Random(seed), fonts)
+            art.build()
+            audio = SoundBank(enabled=True)
+            art_files = art.dump(ART_DIR)
+            audio_files = audio.dump(AUDIO_DIR)
+            print(f"[InkElf] 已导出美术资源 {len(art_files)} 项到 {ART_DIR}：{', '.join(art_files)}")
+            print(f"[InkElf] 已导出音效 {len(audio_files)} 项到 {AUDIO_DIR}：{', '.join(audio_files)}")
+            return 0
+
+        game = Game(seed=args.seed, mute=args.mute)
+        game.run()
+        return 0
+    finally:
+        pygame.quit()
+
+
+if __name__ == "__main__":  # pragma: no cover - 脚本入口
+    raise SystemExit(main())

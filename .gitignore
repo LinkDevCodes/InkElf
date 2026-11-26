@@ -1,0 +1,27 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ---- 虚拟环境 ----
+.venv/
+venv/
+env/
+
+# ---- 运行产物 ----
+exports/
+*.log
+
+# ---- PyCharm / IDEA ----
+.idea/
+*.iml
+out/
+
+# ---- 系统 ----
+.DS_Store
+Thumbs.db
+desktop.ini
